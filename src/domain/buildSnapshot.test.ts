@@ -1,0 +1,177 @@
+import { describe, expect, it } from "vitest";
+import { buildSnapshot, createPriceCache } from "./buildSnapshot";
+import type { Config, Transport } from "./types";
+
+const ethereum = {
+  id: "ethereum",
+  rpcUrl: "https://ethereum-rpc.publicnode.com",
+  nativeAsset: { symbol: "ETH", decimals: 18, coingeckoId: "ethereum" },
+};
+
+const polygon = {
+  id: "polygon",
+  rpcUrl: "https://polygon-bor-rpc.publicnode.com",
+  nativeAsset: { symbol: "POL", decimals: 18, coingeckoId: "matic-network" },
+};
+
+const config: Config = {
+  evmAddress: "0x1111111111111111111111111111111111111111",
+  networks: [ethereum],
+};
+
+const PRICES = "api.coingecko.com";
+
+type Route = unknown | (() => unknown);
+
+/**
+ * Фейковый transport: подбирает ответ по вхождению подстроки в адрес запроса.
+ * Ответ-функция позволяет менять его между обращениями, `log` — считать обращения.
+ */
+function fakeTransport(routes: Record<string, Route>, log?: string[]): Transport {
+  return async (url) => {
+    log?.push(url);
+    const key = Object.keys(routes).find((candidate) => url.includes(candidate));
+    if (key === undefined) {
+      throw new Error(`Фейковый transport не знает адреса: ${url}`);
+    }
+    const route = routes[key];
+    return typeof route === "function" ? (route as () => unknown)() : route;
+  };
+}
+
+describe("buildSnapshot", () => {
+  it("оценивает нативную монету Адреса в Базовой валюте", async () => {
+    const snapshot = await buildSnapshot(
+      config,
+      fakeTransport({
+        // 1.5 ETH в wei
+        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        [PRICES]: { ethereum: { usd: 2000 } },
+      }),
+    );
+
+    expect(snapshot.holdings).toHaveLength(1);
+    const holding = snapshot.holdings[0]!;
+    expect(holding.asset.symbol).toBe("ETH");
+    expect(holding.sourceId).toBe("ethereum");
+    expect(holding.valueUsd).toBe(3000);
+  });
+
+  it("складывает стоимости Холдингов в общую стоимость Портфеля", async () => {
+    const snapshot = await buildSnapshot(
+      { evmAddress: config.evmAddress, networks: [ethereum, polygon] },
+      fakeTransport({
+        // 1.5 ETH по $2000 = $3000
+        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        // 100 POL по $0.5 = $50
+        "polygon-bor-rpc.publicnode.com": { result: "0x56bc75e2d63100000" },
+        [PRICES]: { ethereum: { usd: 2000 }, "matic-network": { usd: 0.5 } },
+      }),
+    );
+
+    expect(snapshot.totalValueUsd).toBe(3050);
+  });
+
+  it("сохраняет количество в восемнадцати знаках без потери точности", async () => {
+    const snapshot = await buildSnapshot(
+      config,
+      fakeTransport({
+        // 1234567890123456789 wei: приведение к числу с плавающей точкой дало бы ...800
+        "ethereum-rpc.publicnode.com": { result: "0x112210f47de98115" },
+        [PRICES]: { ethereum: { usd: 2000 } },
+      }),
+    );
+
+    expect(snapshot.holdings[0]!.amount).toBe(1234567890123456789n);
+  });
+
+  it("проставляет Снимку момент сборки", async () => {
+    const now = new Date("2026-01-01T00:00:00Z");
+
+    const snapshot = await buildSnapshot(
+      config,
+      fakeTransport({
+        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        [PRICES]: { ethereum: { usd: 2000 } },
+      }),
+      { now: () => now },
+    );
+
+    expect(snapshot.at).toEqual(now);
+  });
+
+  describe("цены", () => {
+    it("запрашивает цены всех нативных монет одним обращением", async () => {
+      const requests: string[] = [];
+
+      await buildSnapshot(
+        { evmAddress: config.evmAddress, networks: [ethereum, polygon] },
+        fakeTransport(
+          {
+            "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+            "polygon-bor-rpc.publicnode.com": { result: "0x56bc75e2d63100000" },
+            [PRICES]: { ethereum: { usd: 2000 }, "matic-network": { usd: 0.5 } },
+          },
+          requests,
+        ),
+      );
+
+      expect(requests.filter((url) => url.includes(PRICES))).toHaveLength(1);
+    });
+
+    it("не запрашивает цену повторно в пределах минуты", async () => {
+      const requests: string[] = [];
+      const transport = fakeTransport(
+        {
+          "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+          [PRICES]: { ethereum: { usd: 2000 } },
+        },
+        requests,
+      );
+      const priceCache = createPriceCache();
+      let now = new Date("2026-01-01T00:00:00Z");
+
+      await buildSnapshot(config, transport, { now: () => now, priceCache });
+      now = new Date("2026-01-01T00:00:30Z");
+      await buildSnapshot(config, transport, { now: () => now, priceCache });
+
+      expect(requests.filter((url) => url.includes(PRICES))).toHaveLength(1);
+    });
+
+    it("запрашивает цену заново, когда кэш устарел", async () => {
+      const requests: string[] = [];
+      const transport = fakeTransport(
+        {
+          "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+          [PRICES]: { ethereum: { usd: 2000 } },
+        },
+        requests,
+      );
+      const priceCache = createPriceCache();
+      let now = new Date("2026-01-01T00:00:00Z");
+
+      await buildSnapshot(config, transport, { now: () => now, priceCache });
+      now = new Date("2026-01-01T00:01:01Z");
+      await buildSnapshot(config, transport, { now: () => now, priceCache });
+
+      expect(requests.filter((url) => url.includes(PRICES))).toHaveLength(2);
+    });
+
+    it("не запоминает отсутствие цены как цену", async () => {
+      let priceKnown = false;
+      const transport = fakeTransport({
+        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        [PRICES]: () => (priceKnown ? { ethereum: { usd: 2000 } } : {}),
+      });
+      const priceCache = createPriceCache();
+      const now = new Date("2026-01-01T00:00:00Z");
+
+      const withoutPrice = await buildSnapshot(config, transport, { now: () => now, priceCache });
+      expect(withoutPrice.holdings[0]!.valueUsd).toBeUndefined();
+
+      priceKnown = true;
+      const withPrice = await buildSnapshot(config, transport, { now: () => now, priceCache });
+      expect(withPrice.holdings[0]!.valueUsd).toBe(3000);
+    });
+  });
+});
