@@ -295,9 +295,10 @@ function hyperliquidInfo(request: Record<string, unknown>, context: ReadContext)
 }
 
 /**
- * Спот Hyperliquid по EVM-Адресу владельца, без ключей. Спрашивается ровно два
- * запроса, и оба про спот: открытые позиции, плечо, нереализованный PnL
- * и фандинг лежат в другом состоянии и не читаются вовсе.
+ * Средства владельца на Hyperliquid по EVM-Адресу, без ключей: спотовые
+ * остатки плюс equity перп-счёта. Обеспечение под позициями считается
+ * Холдингом симметрично Lighter (ADR-0004); сами открытые позиции, плечо
+ * и фандинг Холдингами не являются и не читаются.
  *
  * Ключ Актива несёт в себе Источник: у одного и того же USDC на Hyperliquid
  * восемь знаков, а в Сетях шесть, и складывать такие bigint напрямую нельзя.
@@ -308,6 +309,25 @@ function hyperliquidSource(address: string, stableSymbols: string[]): Source {
     title: "Hyperliquid",
     kind: "perp-dex",
     read: async (context): Promise<Reading[]> => {
+      const readings: Reading[] = [];
+
+      // Equity перп-счёта: сколько владелец заберёт, закрывшись сейчас.
+      // Читается симметрично марже Lighter, иначе те же деньги, переведённые
+      // со спота на перп-счёт, молча исчезли бы из суммы (ADR-0004).
+      const perp = (await hyperliquidInfo(
+        { type: "clearinghouseState", user: address },
+        context,
+      )) as { marginSummary?: { accountValue?: unknown } };
+
+      const accountValue = perp.marginSummary?.accountValue;
+      if (typeof accountValue !== "string") {
+        throw new Error("Hyperliquid не отдал equity перп-счёта: в ответе нет marginSummary");
+      }
+      const perpAmount = toMinorUnitsFromText(accountValue, usdHolding.decimals);
+      if (perpAmount > 0n) {
+        readings.push({ asset: usdHolding, amount: perpAmount, address });
+      }
+
       const state = (await hyperliquidInfo(
         { type: "spotClearinghouseState", user: address },
         context,
@@ -319,10 +339,10 @@ function hyperliquidSource(address: string, stableSymbols: string[]): Source {
         throw new Error("Hyperliquid не отдал спотовые остатки: в ответе нет balances");
       }
 
-      // Адрес без средств — успех с нулём Холдингов, а не недоступный Источник.
-      // Описания Активов при этом не нужны, и второй запрос не выполняется.
+      // Спота нет — успех, а не недоступный Источник: equity перп-счёта
+      // уже прочитано, описания спотовых Активов не нужны, запрос не делается.
       if (state.balances.length === 0) {
-        return [];
+        return readings;
       }
 
       const meta = (await hyperliquidInfo({ type: "spotMeta" }, context)) as { tokens?: unknown };
@@ -340,7 +360,6 @@ function hyperliquidSource(address: string, stableSymbols: string[]): Source {
         }
       }
 
-      const readings: Reading[] = [];
       for (const balance of state.balances as HyperliquidBalance[]) {
         const { coin, token, total } = balance;
         if (typeof coin !== "string" || typeof token !== "number" || typeof total !== "string") {

@@ -751,7 +751,11 @@ const LIGHTER = "mainnet.zklighter.elliot.ai";
  * поэтому ответ подбирается по полю type. В `log` его запросы попадают адресом
  * вместе с этим type — так видно, о чём именно Источник спросил.
  */
+/** Перп-счёт пуст, если тест не сказал иначе: большинство тестов про спот. */
+const EMPTY_PERP = { marginSummary: { accountValue: "0.0" } };
+
 function perpTransport(routes: Record<string, Route>, log?: string[]): Transport {
+  const withDefaults: Record<string, Route> = { clearinghouseState: EMPTY_PERP, ...routes };
   return async (url, init) => {
     const type = url.includes(HYPERLIQUID)
       ? (JSON.parse(init!.body!) as { type: string }).type
@@ -759,11 +763,13 @@ function perpTransport(routes: Record<string, Route>, log?: string[]): Transport
     log?.push(type === undefined ? url : `${url} ${type}`);
 
     const key =
-      type !== undefined ? type : Object.keys(routes).find((candidate) => url.includes(candidate));
-    if (key === undefined || !(key in routes)) {
+      type !== undefined
+        ? type
+        : Object.keys(withDefaults).find((candidate) => url.includes(candidate));
+    if (key === undefined || !(key in withDefaults)) {
       throw new Error(`Фейковый transport не знает запроса: ${url}`);
     }
-    const route = routes[key];
+    const route = withDefaults[key];
     return typeof route === "function" ? (route as () => unknown)() : route;
   };
 }
@@ -794,6 +800,51 @@ describe("Hyperliquid", () => {
       balances: balances.map((balance) => ({ ...balance, hold: "0.0", entryNtl: "0.0" })),
     };
   }
+
+  it("включает equity перп-счёта в общую стоимость Портфеля", async () => {
+    // Симметрично марже Lighter: обеспечение под позициями — деньги владельца,
+    // лежащие в Источнике (ADR-0004). Иначе те же средства, переведённые
+    // со спота на перп-счёт, молча исчезли бы из суммы.
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport({
+        clearinghouseState: { marginSummary: { accountValue: "1234.56" } },
+        spotClearinghouseState: { balances: [] },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toHaveLength(1);
+    expect(snapshot.holdings[0]!.asset.symbol).toBe("USD");
+    expect(snapshot.holdings[0]!.amount).toBe(123_456n);
+    expect(snapshot.totalValueUsd).toBe(1234.56);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("не создаёт Холдинг из пустого перп-счёта", async () => {
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport({ spotClearinghouseState: { balances: [] } }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("перечисляет Hyperliquid среди не ответивших, если equity перп-счёта не разобрать", async () => {
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport({
+        clearinghouseState: {},
+        spotClearinghouseState: { balances: [] },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.unavailableSources).toHaveLength(1);
+    expect(snapshot.unavailableSources[0]!.reason).toContain("marginSummary");
+  });
 
   it("включает спотовые остатки в общую стоимость Портфеля", async () => {
     const snapshot = await buildSnapshot(
@@ -925,7 +976,7 @@ describe("Hyperliquid", () => {
     expect(requests.some((request) => request.includes(PRICES))).toBe(false);
   });
 
-  it("спрашивает только спот", async () => {
+  it("спрашивает спот и перп-счёт, но не открытые позиции", async () => {
     const requests: string[] = [];
     await buildSnapshot(
       onlyHyperliquid,
@@ -940,12 +991,13 @@ describe("Hyperliquid", () => {
       noWait,
     );
 
-    // Открытые позиции, плечо, нереализованный PnL и фандинг лежат
-    // в clearinghouseState — его не спрашивают вовсе.
+    // Из перп-счёта берётся только equity из marginSummary. Массив
+    // assetPositions с открытыми позициями, плечом и фандингом не читается:
+    // деньги владельца — Холдинг, сама позиция — нет (ADR-0004).
     const asked = requests
       .filter((request) => request.includes(HYPERLIQUID))
       .map((request) => request.split(" ")[1]);
-    expect(asked).toEqual(["spotClearinghouseState", "spotMeta"]);
+    expect(asked).toEqual(["clearinghouseState", "spotClearinghouseState", "spotMeta"]);
   });
 
   it("даёт Холдингу вид Источника «перп-декс» и отслеживаемый Адрес", async () => {
