@@ -49,6 +49,13 @@ export function App() {
         <>
           <p>{formatUsd(snapshot.totalValueUsd)}</p>
 
+          {snapshot.unpricedAssets.length > 0 && (
+            <p role="alert">
+              Без цены: {snapshot.unpricedAssets.join(", ")}. Эти Активы есть в Портфеле, но
+              в сумму не вошли.
+            </p>
+          )}
+
           {snapshot.unavailableSources.length > 0 && (
             <p role="alert">
               Данные неполные: не ответили{" "}

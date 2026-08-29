@@ -1,19 +1,11 @@
 import { toDecimalNumber } from "./decimal";
+import { createPriceCache, fillPriceCache, priceOf, type PriceCache } from "./prices";
 import { realSleep, withDeadline, withRetry, type Sleep } from "./retry";
 import { listSources } from "./sources";
 import type { Config, Holding, Reading, Snapshot, Source, Transport, Unavailable } from "./types";
 
-/** Цена Актива живёт минуту: обновление экрана не должно бить в источник цен заново. */
-const PRICE_TTL_MS = 60_000;
+export { createPriceCache, type PriceCache } from "./prices";
 
-type CachedPrice = { priceUsd: number; fetchedAtMs: number };
-
-/** Кэш цен переживает отдельную сборку Снимка, поэтому создаётся снаружи. */
-export type PriceCache = Map<string, CachedPrice>;
-
-export function createPriceCache(): PriceCache {
-  return new Map();
-}
 
 export type BuildSnapshotOptions = {
   now?: () => Date;
@@ -44,34 +36,6 @@ async function readSource(
     return { ok: true, source, readings };
   } catch (cause) {
     return { ok: false, source, reason: cause instanceof Error ? cause.message : String(cause) };
-  }
-}
-
-async function fillPriceCache(
-  coingeckoIds: string[],
-  transport: Transport,
-  cache: PriceCache,
-  nowMs: number,
-  signal: AbortSignal,
-): Promise<void> {
-  const missing = [...new Set(coingeckoIds)].filter((id) => {
-    const cached = cache.get(id);
-    return cached === undefined || nowMs - cached.fetchedAtMs >= PRICE_TTL_MS;
-  });
-  if (missing.length === 0) {
-    return;
-  }
-
-  const response = (await transport(
-    `https://api.coingecko.com/api/v3/simple/price?ids=${missing.join(",")}&vs_currencies=usd`,
-    { signal },
-  )) as Record<string, { usd?: number } | undefined>;
-
-  for (const id of missing) {
-    const priceUsd = response[id]?.usd;
-    if (priceUsd !== undefined) {
-      cache.set(id, { priceUsd, fetchedAtMs: nowMs });
-    }
   }
 }
 
@@ -110,22 +74,17 @@ export async function buildSnapshot(
       result.ok ? result.readings.map((reading) => ({ source: result.source, reading })) : [],
     );
 
-    // Цены запрашиваются одним обращением на все прочитанные Активы.
-    try {
-      await fillPriceCache(
-        read.map(({ reading }) => reading.asset.coingeckoId),
-        transport,
-        priceCache,
-        at.getTime(),
-        controller.signal,
-      );
-    } catch {
-      // Недоступность источника цен не делает Источники недоступными:
-      // Холдинги остаются в Снимке с количеством и без стоимости.
-    }
+    // Недоступность источника цен не делает Источники недоступными:
+    // Холдинги остаются в Снимке с количеством и без стоимости.
+    await fillPriceCache(
+      read.map(({ reading }) => reading.asset.price),
+      (url) => withRetry(() => transport(url, { signal: controller.signal }), retry),
+      priceCache,
+      at.getTime(),
+    );
 
     const holdings: Holding[] = read.map(({ source, reading }) => {
-      const priceUsd = priceCache.get(reading.asset.coingeckoId)?.priceUsd;
+      const priceUsd = priceOf(priceCache, reading.asset.price);
       return {
         sourceId: source.id,
         sourceKind: source.kind,
@@ -142,7 +101,13 @@ export async function buildSnapshot(
 
     const totalValueUsd = holdings.reduce((total, holding) => total + (holding.valueUsd ?? 0), 0);
 
-    return { at, holdings, totalValueUsd, unavailableSources };
+    const unpricedAssets = [
+      ...new Set(
+        holdings.filter((holding) => holding.valueUsd === undefined).map((h) => h.asset.symbol),
+      ),
+    ];
+
+    return { at, holdings, totalValueUsd, unavailableSources, unpricedAssets };
   } finally {
     clearTimeout(deadline);
   }

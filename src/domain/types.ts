@@ -8,6 +8,11 @@ export type TransportInit = {
   signal?: AbortSignal;
 };
 
+/** Как узнать цену Актива в Базовой валюте. */
+export type PriceRef =
+  | { kind: "coin"; id: string }
+  | { kind: "contract"; platform: string; contract: string };
+
 /** То, чем владеют: нативная монета Сети либо токен. */
 export type Asset = {
   /**
@@ -19,8 +24,11 @@ export type Asset = {
   decimals: number;
   /** Объявленное назначение, а не наблюдаемое свойство цены. */
   stable: boolean;
-  coingeckoId: string;
+  price: PriceRef;
 };
+
+/** Актив, заданный адресом контракта. */
+export type TokenAsset = Asset & { contract: string };
 
 /** Вид Источника определяет способ чтения, а не оформление. */
 export type SourceKind = "onchain" | "perp-dex" | "exchange";
@@ -68,6 +76,11 @@ export type Snapshot = {
    * данные полные. Снимок честно говорит, чего в нём не хватает.
    */
   unavailableSources: Unavailable[];
+  /**
+   * Активы, попавшие в Снимок с количеством, но без стоимости: источник цен
+   * их не отдал. Пока список непуст, сумма занижена — и это видно.
+   */
+  unpricedAssets: string[];
 };
 
 export type Unavailable = {
@@ -83,6 +96,10 @@ export type NetworkConfig = {
   title: string;
   rpcUrl: string;
   nativeAsset: Asset;
+  /** Отслеживаемые токены Сети. Список фиксирован: индексатор не используется (ADR-0002). */
+  tokens: TokenAsset[];
+  /** Выключенная Сеть не опрашивается вовсе. */
+  enabled?: boolean;
 };
 
 export type Config = {
