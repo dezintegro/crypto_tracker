@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { encodeFunctionResult, parseAbi } from "viem";
 import { buildSnapshot, createPriceCache } from "./buildSnapshot";
+import { HttpError } from "./httpError";
 import type { Config, NetworkConfig, TokenAsset, Transport } from "./types";
 
 const ethereum: NetworkConfig = {
@@ -460,5 +461,940 @@ describe("токены Сети", () => {
 
     expect(requests.some((url) => url.includes("ethereum-rpc"))).toBe(false);
     expect(snapshot.totalValueUsd).toBe(50);
+  });
+});
+
+describe("Bybit ручным вводом", () => {
+  const withBybit: Config = {
+    evmAddress: config.evmAddress,
+    networks: [ethereum],
+    bybitHoldingUsd: 500,
+  };
+
+  /** Любое обращение к сети — уже провал: этот Источник не спрашивает ничего. */
+  const forbiddenTransport: Transport = async (url) => {
+    throw new Error(`Запрос не должен был выполняться: ${url}`);
+  };
+
+  it("включает вписанный остаток в общую стоимость Портфеля", async () => {
+    const snapshot = await buildSnapshot(
+      withBybit,
+      fakeTransport({
+        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        [PRICES]: { ethereum: { usd: 2000 } },
+      }),
+      noWait,
+    );
+
+    // 1.5 ETH по $2000 плюс $500 на бирже
+    expect(snapshot.totalValueUsd).toBe(3500);
+    expect(snapshot.unavailableSources).toEqual([]);
+    expect(snapshot.unpricedAssets).toEqual([]);
+  });
+
+  it("не выполняет ни одного запроса ради остатка на бирже", async () => {
+    const requests: string[] = [];
+    const countingTransport: Transport = async (url) => {
+      requests.push(url);
+      return forbiddenTransport(url);
+    };
+
+    const snapshot = await buildSnapshot(
+      { evmAddress: config.evmAddress, networks: [], bybitHoldingUsd: 500 },
+      countingTransport,
+      noWait,
+    );
+
+    // Ни балансов, ни цены: цена доллара известна без запроса.
+    expect(requests).toEqual([]);
+    expect(snapshot.totalValueUsd).toBe(500);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("даёт Холдингу вид Источника «биржа» и оставляет его без Адреса", async () => {
+    const snapshot = await buildSnapshot(
+      { evmAddress: config.evmAddress, networks: [], bybitHoldingUsd: 500 },
+      forbiddenTransport,
+      noWait,
+    );
+
+    expect(snapshot.holdings).toHaveLength(1);
+    const holding = snapshot.holdings[0]!;
+    expect(holding.sourceId).toBe("bybit");
+    expect(holding.sourceKind).toBe("exchange");
+    expect(holding.address).toBeUndefined();
+  });
+
+  it("не теряет центы вписанного остатка", async () => {
+    const snapshot = await buildSnapshot(
+      { evmAddress: config.evmAddress, networks: [], bybitHoldingUsd: 1234.56 },
+      forbiddenTransport,
+      noWait,
+    );
+
+    expect(snapshot.holdings[0]!.amount).toBe(123_456n);
+    expect(snapshot.totalValueUsd).toBe(1234.56);
+  });
+
+  it("не делает Снимок неполным, когда остаток не задан", async () => {
+    const snapshot = await buildSnapshot(
+      config,
+      fakeTransport({
+        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        [PRICES]: { ethereum: { usd: 2000 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.unavailableSources).toEqual([]);
+    expect(snapshot.holdings.map((holding) => holding.sourceId)).toEqual(["ethereum"]);
+    expect(snapshot.totalValueUsd).toBe(3000);
+  });
+
+  it("считает нулевой остаток успехом с нулём Холдингов, а не недоступным Источником", async () => {
+    const snapshot = await buildSnapshot(
+      { evmAddress: config.evmAddress, networks: [], bybitHoldingUsd: 0 },
+      forbiddenTransport,
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources).toEqual([]);
+    expect(snapshot.totalValueUsd).toBe(0);
+  });
+});
+
+describe("Bitcoin", () => {
+  const BLOCKSTREAM = "blockstream.info";
+  const bitcoinAddress = "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4";
+
+  /** Ответ blockstream: остатка отдельным полем нет, есть четыре суммы в сатоши. */
+  function addressStats(sums: {
+    chainFunded: number;
+    chainSpent: number;
+    mempoolFunded?: number;
+    mempoolSpent?: number;
+  }) {
+    return {
+      address: bitcoinAddress,
+      chain_stats: {
+        funded_txo_sum: sums.chainFunded,
+        spent_txo_sum: sums.chainSpent,
+        tx_count: 2,
+      },
+      mempool_stats: {
+        funded_txo_sum: sums.mempoolFunded ?? 0,
+        spent_txo_sum: sums.mempoolSpent ?? 0,
+        tx_count: 0,
+      },
+    };
+  }
+
+  /** Только Bitcoin: EVM-Сети здесь ничего не проверяют. */
+  const onlyBitcoin: Config = {
+    evmAddress: config.evmAddress,
+    networks: [],
+    bitcoinAddress,
+  };
+
+  it("считает остаток Адреса как разницу полученного и потраченного", async () => {
+    const snapshot = await buildSnapshot(
+      onlyBitcoin,
+      fakeTransport({
+        // 2.5 BTC получено, 1 BTC потрачено => 1.5 BTC
+        [BLOCKSTREAM]: addressStats({ chainFunded: 250_000_000, chainSpent: 100_000_000 }),
+        [PRICES]: { bitcoin: { usd: 50_000 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toHaveLength(1);
+    const holding = snapshot.holdings[0]!;
+    expect(holding.asset.symbol).toBe("BTC");
+    expect(holding.amount).toBe(150_000_000n);
+    expect(holding.valueUsd).toBe(75_000);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("включает в остаток неподтверждённые поступления", async () => {
+    const snapshot = await buildSnapshot(
+      onlyBitcoin,
+      fakeTransport({
+        // 1.5 BTC подтверждённых плюс 0.3 BTC, пришедших и ещё не потраченных
+        [BLOCKSTREAM]: addressStats({
+          chainFunded: 250_000_000,
+          chainSpent: 100_000_000,
+          mempoolFunded: 50_000_000,
+          mempoolSpent: 20_000_000,
+        }),
+        [PRICES]: { bitcoin: { usd: 50_000 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings[0]!.amount).toBe(180_000_000n);
+    expect(snapshot.totalValueUsd).toBe(90_000);
+  });
+
+  it("даёт Холдингу вид Источника «он-чейн» и отслеживаемый Адрес", async () => {
+    const snapshot = await buildSnapshot(
+      onlyBitcoin,
+      fakeTransport({
+        [BLOCKSTREAM]: addressStats({ chainFunded: 1, chainSpent: 0 }),
+        [PRICES]: { bitcoin: { usd: 50_000 } },
+      }),
+      noWait,
+    );
+
+    const holding = snapshot.holdings[0]!;
+    expect(holding.sourceId).toBe("bitcoin");
+    expect(holding.sourceKind).toBe("onchain");
+    expect(holding.address).toBe(bitcoinAddress);
+    // Один сатоши остаётся одним сатоши, а не округляется до нуля.
+    expect(holding.amount).toBe(1n);
+  });
+
+  it("считает пустой Адрес нулём Холдингов и не делает Снимок неполным", async () => {
+    const snapshot = await buildSnapshot(
+      onlyBitcoin,
+      fakeTransport({
+        // Существующий Адрес, всё полученное потрачено: узел ответил, средств нет.
+        [BLOCKSTREAM]: addressStats({ chainFunded: 1_603_723, chainSpent: 1_603_723 }),
+        [PRICES]: { bitcoin: { usd: 50_000 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources).toEqual([]);
+    expect(snapshot.totalValueUsd).toBe(0);
+  });
+
+  it("перечисляет Bitcoin среди не ответивших, когда blockstream недоступен", async () => {
+    const snapshot = await buildSnapshot(
+      { evmAddress: config.evmAddress, networks: [ethereum], bitcoinAddress },
+      fakeTransport({
+        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        [BLOCKSTREAM]: () => {
+          throw new Error("blockstream недоступен");
+        },
+        [PRICES]: { ethereum: { usd: 2000 } },
+      }),
+      noWait,
+    );
+
+    // Остальные Источники не отменяются, но Снимок честно говорит, чего в нём нет.
+    expect(snapshot.totalValueUsd).toBe(3000);
+    expect(snapshot.unavailableSources).toHaveLength(1);
+    expect(snapshot.unavailableSources[0]!.sourceId).toBe("bitcoin");
+    expect(snapshot.unavailableSources[0]!.title).toBe("Bitcoin");
+  });
+
+  it("не выдаёт опечатку в Адресе за пустой Адрес", async () => {
+    const snapshot = await buildSnapshot(
+      onlyBitcoin,
+      fakeTransport({
+        // Опечатка в Адресе: blockstream отвечает 400, transport это выбрасывает.
+        [BLOCKSTREAM]: () => {
+          throw new Error("Запрос к blockstream.info завершился со статусом 400");
+        },
+        [PRICES]: { bitcoin: { usd: 50_000 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["bitcoin"]);
+    expect(snapshot.unavailableSources[0]!.reason).toContain("400");
+  });
+
+  it("не выдаёт ответ без сумм за нулевой остаток", async () => {
+    const snapshot = await buildSnapshot(
+      onlyBitcoin,
+      fakeTransport({
+        [BLOCKSTREAM]: { address: bitcoinAddress },
+        [PRICES]: { bitcoin: { usd: 50_000 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources).toHaveLength(1);
+    expect(snapshot.unavailableSources[0]!.reason).toContain("funded_txo_sum");
+  });
+
+  it("не спрашивает blockstream, когда Адрес не задан", async () => {
+    const requests: string[] = [];
+    const snapshot = await buildSnapshot(
+      config,
+      fakeTransport(
+        {
+          "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+          [PRICES]: { ethereum: { usd: 2000 } },
+        },
+        requests,
+      ),
+      noWait,
+    );
+
+    expect(requests.some((url) => url.includes(BLOCKSTREAM))).toBe(false);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+});
+
+const HYPERLIQUID = "api.hyperliquid.xyz";
+const LIGHTER = "mainnet.zklighter.elliot.ai";
+
+/**
+ * Фейковый transport перп-дексов. Hyperliquid различает запросы телом, а не
+ * адресом: и остатки, и описания Активов идут POST-ом на один и тот же адрес,
+ * поэтому ответ подбирается по полю type. В `log` его запросы попадают адресом
+ * вместе с этим type — так видно, о чём именно Источник спросил.
+ */
+function perpTransport(routes: Record<string, Route>, log?: string[]): Transport {
+  return async (url, init) => {
+    const type = url.includes(HYPERLIQUID)
+      ? (JSON.parse(init!.body!) as { type: string }).type
+      : undefined;
+    log?.push(type === undefined ? url : `${url} ${type}`);
+
+    const key =
+      type !== undefined ? type : Object.keys(routes).find((candidate) => url.includes(candidate));
+    if (key === undefined || !(key in routes)) {
+      throw new Error(`Фейковый transport не знает запроса: ${url}`);
+    }
+    const route = routes[key];
+    return typeof route === "function" ? (route as () => unknown)() : route;
+  };
+}
+
+describe("Hyperliquid", () => {
+  const onlyHyperliquid: Config = {
+    evmAddress: config.evmAddress,
+    networks: [],
+    perpDexes: { hyperliquid: true },
+  };
+
+  /**
+   * spotMeta как он приходит живьём: число знаков лежит в weiDecimals,
+   * а szDecimals — это шаг размера в стакане, и у HYPE они расходятся.
+   */
+  const spotMeta = {
+    tokens: [
+      { name: "USDC", index: 0, weiDecimals: 8, szDecimals: 8 },
+      { name: "PURR", index: 1, weiDecimals: 5, szDecimals: 0 },
+      { name: "HYPE", index: 150, weiDecimals: 8, szDecimals: 2 },
+      { name: "MAX", index: 734, weiDecimals: 6, szDecimals: 1 },
+    ],
+  };
+
+  /** Остатки приходят в человеческих единицах строкой, а не в минимальных. */
+  function spotState(balances: { coin: string; token: number; total: string }[]) {
+    return {
+      balances: balances.map((balance) => ({ ...balance, hold: "0.0", entryNtl: "0.0" })),
+    };
+  }
+
+  it("включает спотовые остатки в общую стоимость Портфеля", async () => {
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport({
+        spotClearinghouseState: spotState([
+          { coin: "USDC", token: 0, total: "2.0" },
+          { coin: "HYPE", token: 150, total: "1.5" },
+        ]),
+        spotMeta,
+        [PRICES]: { "usd-coin": { usd: 1 }, hyperliquid: { usd: 40 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.asset.symbol)).toEqual(["USDC", "HYPE"]);
+    // 2 USDC при восьми знаках и 1.5 HYPE при восьми знаках.
+    expect(snapshot.holdings.map((holding) => holding.amount)).toEqual([200_000_000n, 150_000_000n]);
+    expect(snapshot.totalValueUsd).toBe(62);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("берёт число знаков из weiDecimals, а не из szDecimals", async () => {
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport({
+        spotClearinghouseState: spotState([{ coin: "HYPE", token: 150, total: "1673.78676324" }]),
+        spotMeta,
+        [PRICES]: { hyperliquid: { usd: 40 } },
+      }),
+      noWait,
+    );
+
+    // szDecimals у HYPE равен 2: по нему вышло бы 167378n, в шесть порядков меньше.
+    expect(snapshot.holdings[0]!.amount).toBe(167_378_676_324n);
+    expect(snapshot.holdings[0]!.valueUsd).toBeCloseTo(66_951.47, 2);
+  });
+
+  it("не удлиняет количество лишними знаками, пришедшими от Источника", async () => {
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport({
+        // Артефакт сериализации f64 на стороне Hyperliquid: знаков после запятой
+        // больше, чем есть у Актива. Наивный сдвиг запятой завысил бы количество.
+        spotClearinghouseState: spotState([
+          { coin: "PURR", token: 1, total: "62.974810000000001" },
+          { coin: "MAX", token: 734, total: "1998000008.7779300213" },
+        ]),
+        spotMeta,
+        [PRICES]: { "purr-2": { usd: 0.1 } },
+      }),
+      noWait,
+    );
+
+    // PURR при пяти знаках: 62.97481. MAX при шести: 1998000008.777930.
+    expect(snapshot.holdings.map((holding) => holding.amount)).toEqual([
+      6_297_481n,
+      1_998_000_008_777_930n,
+    ]);
+  });
+
+  it("не показывает Актив с нулевым остатком", async () => {
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport({
+        spotClearinghouseState: spotState([
+          { coin: "USDC", token: 0, total: "0.0" },
+          { coin: "HYPE", token: 150, total: "1.5" },
+        ]),
+        spotMeta,
+        [PRICES]: { "usd-coin": { usd: 1 }, hyperliquid: { usd: 40 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.asset.symbol)).toEqual(["HYPE"]);
+  });
+
+  it("считает спот без средств нулём Холдингов и не делает Снимок неполным", async () => {
+    const requests: string[] = [];
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport({ spotClearinghouseState: { balances: [] } }, requests),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources).toEqual([]);
+    expect(snapshot.totalValueUsd).toBe(0);
+    // Описания Активов не нужны, когда описывать нечего.
+    expect(requests.some((request) => request.includes("spotMeta"))).toBe(false);
+  });
+
+  it("не выдаёт Актив без weiDecimals за нулевой остаток", async () => {
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport({
+        spotClearinghouseState: spotState([{ coin: "НОВЫЙ", token: 999, total: "10.0" }]),
+        spotMeta,
+        [PRICES]: {},
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["hyperliquid"]);
+    expect(snapshot.unavailableSources[0]!.reason).toContain("НОВЫЙ");
+  });
+
+  it("не оценивает Актив без проверенного идентификатора цены", async () => {
+    const requests: string[] = [];
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport(
+        {
+          spotClearinghouseState: spotState([{ coin: "MAX", token: 734, total: "100.0" }]),
+          spotMeta,
+        },
+        requests,
+      ),
+      noWait,
+    );
+
+    // Количество в Снимке есть, стоимости нет, и это видно в unpricedAssets:
+    // угаданный по symbol идентификатор подставил бы цену чужой монеты.
+    expect(snapshot.holdings[0]!.amount).toBe(100_000_000n);
+    expect(snapshot.holdings[0]!.valueUsd).toBeUndefined();
+    expect(snapshot.unpricedAssets).toEqual(["MAX"]);
+    expect(requests.some((request) => request.includes(PRICES))).toBe(false);
+  });
+
+  it("спрашивает только спот", async () => {
+    const requests: string[] = [];
+    await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport(
+        {
+          spotClearinghouseState: spotState([{ coin: "USDC", token: 0, total: "2.0" }]),
+          spotMeta,
+          [PRICES]: { "usd-coin": { usd: 1 } },
+        },
+        requests,
+      ),
+      noWait,
+    );
+
+    // Открытые позиции, плечо, нереализованный PnL и фандинг лежат
+    // в clearinghouseState — его не спрашивают вовсе.
+    const asked = requests
+      .filter((request) => request.includes(HYPERLIQUID))
+      .map((request) => request.split(" ")[1]);
+    expect(asked).toEqual(["spotClearinghouseState", "spotMeta"]);
+  });
+
+  it("даёт Холдингу вид Источника «перп-декс» и отслеживаемый Адрес", async () => {
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport({
+        spotClearinghouseState: spotState([{ coin: "USDC", token: 0, total: "2.0" }]),
+        spotMeta,
+        [PRICES]: { "usd-coin": { usd: 1 } },
+      }),
+      noWait,
+    );
+
+    const holding = snapshot.holdings[0]!;
+    expect(holding.sourceId).toBe("hyperliquid");
+    expect(holding.sourceKind).toBe("perp-dex");
+    expect(holding.address).toBe(config.evmAddress);
+    // Число знаков у спотового USDC на Hyperliquid — восемь, а не шесть,
+    // поэтому ключ агрегации несёт в себе Источник.
+    expect(holding.asset.decimals).toBe(8);
+    expect(holding.asset.key).toBe("hyperliquid:USDC");
+  });
+
+  it("перечисляет Hyperliquid среди не ответивших, не отменяя остальные Источники", async () => {
+    const snapshot = await buildSnapshot(
+      { ...onlyHyperliquid, networks: [ethereum] },
+      perpTransport({
+        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        spotClearinghouseState: () => {
+          throw new Error("Hyperliquid недоступен");
+        },
+        [PRICES]: { ethereum: { usd: 2000 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.totalValueUsd).toBe(3000);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["hyperliquid"]);
+    expect(snapshot.unavailableSources[0]!.title).toBe("Hyperliquid");
+  });
+});
+
+describe("Lighter", () => {
+  const onlyLighter: Config = {
+    evmAddress: config.evmAddress,
+    networks: [],
+    perpDexes: { lighter: true },
+  };
+
+  /** Число знаков и котировка приходят одним публичным ответом, без ключей. */
+  const assetDetails = {
+    code: 200,
+    asset_details: [
+      { asset_id: 2, symbol: "LIT", decimals: 8, index_price: "3.518856", l1_decimals: 18 },
+      { asset_id: 3, symbol: "USDC", decimals: 6, index_price: "1.000000", l1_decimals: 6 },
+    ],
+  };
+
+  type FakeAsset = { asset_id: number; balance: string; locked?: string; margin?: string };
+
+  /**
+   * Аккаунт как он приходит живьём: рядом с assets лежат collateral
+   * и total_asset_value — только маржинальная часть, по которой сумму
+   * считать нельзя, — и positions, которые не читаются вовсе.
+   */
+  function account(assets: FakeAsset[], extra: Record<string, unknown> = {}) {
+    return {
+      account_index: 3,
+      l1_address: config.evmAddress,
+      collateral: "0.610000",
+      total_asset_value: "0.61",
+      available_balance: "0.610000",
+      positions: [],
+      assets: assets.map((asset) => ({
+        symbol: "",
+        asset_id: asset.asset_id,
+        balance: asset.balance,
+        locked_balance: asset.locked ?? "0.000000",
+        margin_balance: asset.margin ?? "0.000000",
+        margin_mode: "disabled",
+      })),
+      ...extra,
+    };
+  }
+
+  function accounts(...list: ReturnType<typeof account>[]) {
+    return { code: 200, total: list.length, accounts: list };
+  }
+
+  it("суммирует остатки всех аккаунтов Адреса, а не только первого", async () => {
+    const snapshot = await buildSnapshot(
+      onlyLighter,
+      perpTransport({
+        // Мастер-аккаунт и два субаккаунта: у каждого свои остатки.
+        "/account": accounts(
+          account([{ asset_id: 3, balance: "1.000000" }]),
+          account([{ asset_id: 3, balance: "2.000000" }]),
+          account([{ asset_id: 3, balance: "0.250000" }]),
+        ),
+        assetDetails,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toHaveLength(1);
+    expect(snapshot.holdings[0]!.amount).toBe(3_250_000n);
+    expect(snapshot.totalValueUsd).toBe(3.25);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("считает маржинальную часть остатком, а не только свободную", async () => {
+    const snapshot = await buildSnapshot(
+      onlyLighter,
+      perpTransport({
+        "/account": accounts(
+          account([{ asset_id: 3, balance: "5.000000", locked: "1.000000", margin: "97449.990000" }]),
+        ),
+        assetDetails,
+      }),
+      noWait,
+    );
+
+    // По collateral вышло бы 0.61 — это только маржинальная часть,
+    // а честная сумма складывается по assets.
+    expect(snapshot.holdings[0]!.amount).toBe(97_455_990_000n);
+    expect(snapshot.totalValueUsd).toBeCloseTo(97_455.99, 2);
+  });
+
+  it("приводит количество к числу знаков Актива", async () => {
+    const snapshot = await buildSnapshot(
+      onlyLighter,
+      perpTransport({
+        "/account": accounts(account([{ asset_id: 2, balance: "460.00000000" }])),
+        assetDetails,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings[0]!.asset.symbol).toBe("LIT");
+    expect(snapshot.holdings[0]!.asset.decimals).toBe(8);
+    expect(snapshot.holdings[0]!.amount).toBe(46_000_000_000n);
+    // Цену Актива Lighter отдаёт вместе с описанием, спрашивать её негде больше.
+    expect(snapshot.holdings[0]!.valueUsd).toBeCloseTo(1618.67, 2);
+  });
+
+  it("не читает открытые позиции", async () => {
+    const snapshot = await buildSnapshot(
+      onlyLighter,
+      perpTransport({
+        "/account": accounts(
+          account([{ asset_id: 3, balance: "5.000000" }], {
+            positions: [
+              {
+                market_id: 1,
+                sign: 1,
+                position: "3.5000",
+                avg_entry_price: "2400.00",
+                unrealized_pnl: "120.500000",
+                allocated_margin: "800.000000",
+              },
+            ],
+          }),
+        ),
+        assetDetails,
+      }),
+      noWait,
+    );
+
+    // Плечо, нереализованный PnL и фандинг Холдингами не являются.
+    expect(snapshot.holdings).toHaveLength(1);
+    expect(snapshot.holdings[0]!.amount).toBe(5_000_000n);
+    expect(snapshot.totalValueUsd).toBe(5);
+  });
+
+  it("узнаёт «аккаунта нет» у любого transport, не только у нашего класса ошибки", async () => {
+    // transport инжектируемый: обёртка с логом или транспорт из воркера
+    // бросят ошибку другого класса с теми же полями. Различать надо по форме,
+    // иначе владелец без счёта на Lighter получит вечно неполный Снимок.
+    const foreignError = Object.assign(new Error("400 от чужой обёртки"), {
+      status: 400,
+      body: { code: 21100, message: "account not found" },
+    });
+
+    const snapshot = await buildSnapshot(
+      onlyLighter,
+      perpTransport({
+        "/account": () => {
+          throw foreignError;
+        },
+        assetDetails,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("не оценивает Актив в ноль, когда котировка пустая или нулевая", async () => {
+    for (const quote of ["", "0.000000"]) {
+      const snapshot = await buildSnapshot(
+        onlyLighter,
+        perpTransport({
+          "/account": accounts(account([{ asset_id: 3, balance: "100.000000" }])),
+          "/assetDetails": {
+            code: 200,
+            asset_details: [
+              { asset_id: 3, symbol: "USDC", decimals: 6, index_price: quote, l1_decimals: 6 },
+            ],
+          },
+        }),
+        noWait,
+      );
+
+      expect(snapshot.holdings).toHaveLength(1);
+      expect(snapshot.holdings[0]!.valueUsd).toBeUndefined();
+      expect(snapshot.unpricedAssets).toEqual(["USDC"]);
+      expect(snapshot.totalValueUsd).toBe(0);
+    }
+  });
+
+  it("не роняет Источник из-за нулевой записи об Активе без описания", async () => {
+    const snapshot = await buildSnapshot(
+      onlyLighter,
+      perpTransport({
+        "/account": accounts(
+          account([
+            { asset_id: 3, balance: "100.000000" },
+            // Актива нет в описаниях, но и денег в нём нет: Lighter добавляет
+            // Активы, и рассинхрон двух списков — обычное состояние.
+            { asset_id: 77, balance: "0.000000" },
+          ]),
+        ),
+        assetDetails,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.unavailableSources).toEqual([]);
+    expect(snapshot.holdings).toHaveLength(1);
+    expect(snapshot.holdings[0]!.amount).toBe(100_000_000n);
+  });
+
+  it("считает Адрес без аккаунта нулём Холдингов и не делает Снимок неполным", async () => {
+    const requests: string[] = [];
+    const snapshot = await buildSnapshot(
+      onlyLighter,
+      perpTransport(
+        {
+          // Lighter отдаёт «аккаунта нет» статусом 400 с кодом в теле,
+          // а не пустым ответом с двумястами.
+          "/account": () => {
+            throw new HttpError(`${LIGHTER}/api/v1/account`, 400, {
+              code: 21100,
+              message: "account not found",
+            });
+          },
+          assetDetails,
+        },
+        requests,
+      ),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources).toEqual([]);
+    expect(snapshot.totalValueUsd).toBe(0);
+    expect(requests.some((request) => request.includes("assetDetails"))).toBe(false);
+  });
+
+  it("перечисляет Lighter среди не ответивших, не отменяя остальные Источники", async () => {
+    const snapshot = await buildSnapshot(
+      { ...onlyLighter, networks: [ethereum] },
+      perpTransport({
+        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        "/account": () => {
+          throw new HttpError(`${LIGHTER}/api/v1/account`, 500, undefined);
+        },
+        assetDetails,
+        [PRICES]: { ethereum: { usd: 2000 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.totalValueUsd).toBe(3000);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["lighter"]);
+    expect(snapshot.unavailableSources[0]!.title).toBe("Lighter");
+  });
+
+  it("не выдаёт Актив без описания за нулевой остаток", async () => {
+    const snapshot = await buildSnapshot(
+      onlyLighter,
+      perpTransport({
+        "/account": accounts(account([{ asset_id: 99, balance: "10.000000" }])),
+        assetDetails,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["lighter"]);
+    expect(snapshot.unavailableSources[0]!.reason).toContain("99");
+  });
+
+  it("не показывает Актив с нулевым остатком", async () => {
+    const snapshot = await buildSnapshot(
+      onlyLighter,
+      perpTransport({
+        "/account": accounts(
+          account([
+            { asset_id: 2, balance: "0.00000000" },
+            { asset_id: 3, balance: "5.000000" },
+          ]),
+        ),
+        assetDetails,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.asset.symbol)).toEqual(["USDC"]);
+  });
+
+  it("даёт Холдингу вид Источника «перп-декс» и отслеживаемый Адрес", async () => {
+    const snapshot = await buildSnapshot(
+      onlyLighter,
+      perpTransport({
+        "/account": accounts(account([{ asset_id: 3, balance: "5.000000" }])),
+        assetDetails,
+      }),
+      noWait,
+    );
+
+    const holding = snapshot.holdings[0]!;
+    expect(holding.sourceId).toBe("lighter");
+    expect(holding.sourceKind).toBe("perp-dex");
+    expect(holding.address).toBe(config.evmAddress);
+    expect(holding.asset.key).toBe("lighter:USDC");
+  });
+
+  it("спрашивает аккаунты по L1-Адресу владельца", async () => {
+    const requests: string[] = [];
+    await buildSnapshot(
+      onlyLighter,
+      perpTransport(
+        {
+          "/account": accounts(account([{ asset_id: 3, balance: "5.000000" }])),
+          assetDetails,
+        },
+        requests,
+      ),
+      noWait,
+    );
+
+    const asked = requests.find((request) => request.includes("/account"))!;
+    expect(asked).toContain("by=l1_address");
+    expect(asked).toContain(config.evmAddress);
+  });
+});
+
+describe("перп-дексы вместе", () => {
+  const bothPerpDexes: Config = {
+    evmAddress: config.evmAddress,
+    networks: [],
+    perpDexes: { hyperliquid: true, lighter: true },
+  };
+
+  const spotMeta = { tokens: [{ name: "USDC", index: 0, weiDecimals: 8, szDecimals: 8 }] };
+
+  const hyperliquidSpot = {
+    balances: [{ coin: "USDC", token: 0, total: "2.0", hold: "0.0", entryNtl: "0.0" }],
+  };
+
+  const lighterAccount = {
+    code: 200,
+    total: 1,
+    accounts: [
+      {
+        account_index: 3,
+        positions: [],
+        assets: [
+          {
+            asset_id: 3,
+            symbol: "USDC",
+            balance: "3.250000",
+            locked_balance: "0.000000",
+            margin_balance: "0.000000",
+          },
+        ],
+      },
+    ],
+  };
+
+  const lighterDetails = {
+    code: 200,
+    asset_details: [{ asset_id: 3, symbol: "USDC", decimals: 6, index_price: "1.000000" }],
+  };
+
+  it("включает спот обоих перп-дексов в общую стоимость Портфеля", async () => {
+    const snapshot = await buildSnapshot(
+      bothPerpDexes,
+      perpTransport({
+        spotClearinghouseState: hyperliquidSpot,
+        spotMeta,
+        "/account": lighterAccount,
+        assetDetails: lighterDetails,
+        [PRICES]: { "usd-coin": { usd: 1 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.sourceId)).toEqual([
+      "hyperliquid",
+      "lighter",
+    ]);
+    // Один и тот же symbol с разным числом знаков: 8 на Hyperliquid, 6 на Lighter.
+    expect(snapshot.holdings.map((holding) => holding.amount)).toEqual([200_000_000n, 3_250_000n]);
+    expect(snapshot.totalValueUsd).toBe(5.25);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("не отменяет один перп-декс отказом другого", async () => {
+    const snapshot = await buildSnapshot(
+      bothPerpDexes,
+      perpTransport({
+        spotClearinghouseState: () => {
+          throw new Error("Hyperliquid недоступен");
+        },
+        "/account": lighterAccount,
+        assetDetails: lighterDetails,
+        [PRICES]: { "usd-coin": { usd: 1 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.totalValueUsd).toBe(3.25);
+    expect(snapshot.holdings.map((holding) => holding.sourceId)).toEqual(["lighter"]);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["hyperliquid"]);
+  });
+
+  it("не спрашивает невключённые перп-дексы", async () => {
+    const requests: string[] = [];
+    const snapshot = await buildSnapshot(
+      { evmAddress: config.evmAddress, networks: [] },
+      perpTransport({}, requests),
+      noWait,
+    );
+
+    expect(requests).toEqual([]);
+    expect(snapshot.unavailableSources).toEqual([]);
+    expect(snapshot.totalValueUsd).toBe(0);
   });
 });

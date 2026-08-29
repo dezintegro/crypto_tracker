@@ -15,14 +15,25 @@ export function createPriceCache(): PriceCache {
   return new Map();
 }
 
+/** Цена, которую нужно спрашивать у источника цен. */
+type FetchedPriceRef = Extract<PriceRef, { kind: "coin" | "contract" }>;
+
 /** CoinGecko отвечает адресами в нижнем регистре — ключ должен совпадать. */
-export function priceKey(ref: PriceRef): string {
+export function priceKey(ref: FetchedPriceRef): string {
   return ref.kind === "coin"
     ? `coin:${ref.id}`
     : `contract:${ref.platform}:${ref.contract.toLowerCase()}`;
 }
 
 export function priceOf(cache: PriceCache, ref: PriceRef): number | undefined {
+  // Цена, известная без запроса, мимо кэша: спрашивать нечего и устаревать нечему.
+  if (ref.kind === "fixed") {
+    return ref.priceUsd;
+  }
+  // Неизвестная цена так и остаётся неизвестной: Актив уйдёт в unpricedAssets.
+  if (ref.kind === "unknown") {
+    return undefined;
+  }
   return cache.get(priceKey(ref))?.priceUsd;
 }
 
@@ -39,8 +50,13 @@ export async function fillPriceCache(
   cache: PriceCache,
   nowMs: number,
 ): Promise<void> {
-  const missing = new Map<string, PriceRef>();
+  const missing = new Map<string, FetchedPriceRef>();
   for (const ref of refs) {
+    // Цена, известная без запроса, и цена, которую спрашивать негде,
+    // в запрос не попадают вовсе.
+    if (ref.kind === "fixed" || ref.kind === "unknown") {
+      continue;
+    }
     const key = priceKey(ref);
     const cached = cache.get(key);
     if (cached === undefined || nowMs - cached.fetchedAtMs >= PRICE_TTL_MS) {
