@@ -5,33 +5,54 @@ export type TransportInit = {
   method?: string;
   headers?: Record<string, string>;
   body?: string;
+  signal?: AbortSignal;
 };
 
 /** То, чем владеют: нативная монета Сети либо токен. */
 export type Asset = {
+  /**
+   * Ключ агрегации поперёк Источников. Не symbol: нативный и мостовой USDC
+   * на Optimism отдают одинаковые symbol и name, различает их только ключ.
+   */
+  key: string;
   symbol: string;
   decimals: number;
+  /** Объявленное назначение, а не наблюдаемое свойство цены. */
+  stable: boolean;
   coingeckoId: string;
 };
 
-/** Он-чейн Источник: балансы читаются его узлом. */
-export type NetworkConfig = {
-  id: string;
-  rpcUrl: string;
-  nativeAsset: Asset;
+/** Вид Источника определяет способ чтения, а не оформление. */
+export type SourceKind = "onchain" | "perp-dex" | "exchange";
+
+/** Прочитанное количество: Холдинг до оценки в Базовой валюте. */
+export type Reading = {
+  asset: Asset;
+  /** Целое число в минимальных единицах Актива (ADR-0003). */
+  amount: bigint;
+  /** У биржи Адреса нет. */
+  address?: string;
 };
 
-export type Config = {
-  evmAddress: string;
-  networks: NetworkConfig[];
+export type ReadContext = {
+  transport: Transport;
+  signal: AbortSignal;
+};
+
+/** Место, где могут лежать средства, вместе со способом их прочитать. */
+export type Source = {
+  id: string;
+  title: string;
+  kind: SourceKind;
+  read: (context: ReadContext) => Promise<Reading[]>;
 };
 
 /** Спотовый остаток: сколько Актива лежит на Адресе в Источнике. */
 export type Holding = {
   sourceId: string;
-  address: string;
+  sourceKind: SourceKind;
+  address?: string;
   asset: Asset;
-  /** Целое число в минимальных единицах Актива (ADR-0003). */
   amount: bigint;
   priceUsd: number | undefined;
   valueUsd: number | undefined;
@@ -41,6 +62,30 @@ export type Holding = {
 export type Snapshot = {
   at: Date;
   holdings: Holding[];
-  /** Стоимость Портфеля: сумма стоимостей Холдингов с известной ценой. */
   totalValueUsd: number;
+  /**
+   * Источники, которые не удалось опросить. Пустой список означает, что
+   * данные полные. Снимок честно говорит, чего в нём не хватает.
+   */
+  unavailableSources: Unavailable[];
+};
+
+export type Unavailable = {
+  sourceId: string;
+  title: string;
+  reason: string;
+};
+
+// ─────────── конфигурация ───────────
+
+export type NetworkConfig = {
+  id: string;
+  title: string;
+  rpcUrl: string;
+  nativeAsset: Asset;
+};
+
+export type Config = {
+  evmAddress: string;
+  networks: NetworkConfig[];
 };

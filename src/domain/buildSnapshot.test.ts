@@ -4,15 +4,32 @@ import type { Config, Transport } from "./types";
 
 const ethereum = {
   id: "ethereum",
+  title: "Ethereum",
   rpcUrl: "https://ethereum-rpc.publicnode.com",
-  nativeAsset: { symbol: "ETH", decimals: 18, coingeckoId: "ethereum" },
+  nativeAsset: {
+    key: "ethereum:native",
+    symbol: "ETH",
+    decimals: 18,
+    stable: false,
+    coingeckoId: "ethereum",
+  },
 };
 
 const polygon = {
   id: "polygon",
+  title: "Polygon",
   rpcUrl: "https://polygon-bor-rpc.publicnode.com",
-  nativeAsset: { symbol: "POL", decimals: 18, coingeckoId: "matic-network" },
+  nativeAsset: {
+    key: "polygon:native",
+    symbol: "POL",
+    decimals: 18,
+    stable: false,
+    coingeckoId: "matic-network",
+  },
 };
+
+/** Ретраи без ожидания: тесты не должны платить за нарастающую задержку. */
+const noWait = { attempts: 2, sleep: async () => {} };
 
 const config: Config = {
   evmAddress: "0x1111111111111111111111111111111111111111",
@@ -173,5 +190,116 @@ describe("buildSnapshot", () => {
       const withPrice = await buildSnapshot(config, transport, { now: () => now, priceCache });
       expect(withPrice.holdings[0]!.valueUsd).toBe(3000);
     });
+  });
+});
+
+describe("Полнота", () => {
+  const bothNetworks = { evmAddress: config.evmAddress, networks: [ethereum, polygon] };
+
+  it("считает данные полными, когда все Источники ответили", async () => {
+    const snapshot = await buildSnapshot(
+      bothNetworks,
+      fakeTransport({
+        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        "polygon-bor-rpc.publicnode.com": { result: "0x56bc75e2d63100000" },
+        [PRICES]: { ethereum: { usd: 2000 }, "matic-network": { usd: 0.5 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("не отменяет остальные Источники, когда один не ответил", async () => {
+    const snapshot = await buildSnapshot(
+      bothNetworks,
+      fakeTransport({
+        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        "polygon-bor-rpc.publicnode.com": () => {
+          throw new Error("узел недоступен");
+        },
+        [PRICES]: { ethereum: { usd: 2000 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toHaveLength(1);
+    expect(snapshot.totalValueUsd).toBe(3000);
+    expect(snapshot.unavailableSources).toHaveLength(1);
+    expect(snapshot.unavailableSources[0]!.sourceId).toBe("polygon");
+    expect(snapshot.unavailableSources[0]!.title).toBe("Polygon");
+  });
+
+  it("считает Источник доступным, если он ответил со второй попытки", async () => {
+    let attempts = 0;
+    const snapshot = await buildSnapshot(
+      config,
+      fakeTransport({
+        "ethereum-rpc.publicnode.com": () => {
+          attempts += 1;
+          if (attempts === 1) {
+            throw new Error("разовый таймаут");
+          }
+          return { result: "0x14d1120d7b160000" };
+        },
+        [PRICES]: { ethereum: { usd: 2000 } },
+      }),
+      noWait,
+    );
+
+    expect(attempts).toBe(2);
+    expect(snapshot.unavailableSources).toEqual([]);
+    expect(snapshot.totalValueUsd).toBe(3000);
+  });
+
+  it("перечисляет Источник, не ответивший после всех попыток", async () => {
+    let attempts = 0;
+    const snapshot = await buildSnapshot(
+      config,
+      fakeTransport({
+        "ethereum-rpc.publicnode.com": () => {
+          attempts += 1;
+          throw new Error("узел недоступен");
+        },
+        [PRICES]: { ethereum: { usd: 2000 } },
+      }),
+      noWait,
+    );
+
+    expect(attempts).toBe(2);
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources).toHaveLength(1);
+  });
+
+  it("не подвешивает сборку на зависшем Источнике", async () => {
+    const snapshot = await buildSnapshot(
+      bothNetworks,
+      fakeTransport({
+        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        "polygon-bor-rpc.publicnode.com": () => new Promise(() => {}),
+        [PRICES]: { ethereum: { usd: 2000 } },
+      }),
+      { attempts: 1, sleep: async () => {}, deadlineMs: 20 },
+    );
+
+    expect(snapshot.holdings).toHaveLength(1);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["polygon"]);
+  });
+
+  it("не считает Источник недоступным, если недоступен только источник цен", async () => {
+    const snapshot = await buildSnapshot(
+      config,
+      fakeTransport({
+        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        [PRICES]: () => {
+          throw new Error("CoinGecko недоступен");
+        },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.unavailableSources).toEqual([]);
+    expect(snapshot.holdings).toHaveLength(1);
+    expect(snapshot.holdings[0]!.valueUsd).toBeUndefined();
   });
 });

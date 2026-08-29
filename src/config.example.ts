@@ -10,8 +10,15 @@ export const config: Config = {
   networks: [
     {
       id: "ethereum",
+      title: "Ethereum",
       rpcUrl: "https://ethereum-rpc.publicnode.com",
-      nativeAsset: { symbol: "ETH", decimals: 18, coingeckoId: "ethereum" },
+      nativeAsset: {
+        key: "ethereum:native",
+        symbol: "ETH",
+        decimals: 18,
+        stable: false,
+        coingeckoId: "ethereum",
+      },
     },
   ],
 };

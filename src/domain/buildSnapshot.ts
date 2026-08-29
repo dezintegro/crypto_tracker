@@ -1,5 +1,7 @@
 import { toDecimalNumber } from "./decimal";
-import type { Config, Holding, NetworkConfig, Snapshot, Transport } from "./types";
+import { realSleep, withDeadline, withRetry, type Sleep } from "./retry";
+import { listSources } from "./sources";
+import type { Config, Holding, Reading, Snapshot, Source, Transport, Unavailable } from "./types";
 
 /** Цена Актива живёт минуту: обновление экрана не должно бить в источник цен заново. */
 const PRICE_TTL_MS = 60_000;
@@ -16,40 +18,41 @@ export function createPriceCache(): PriceCache {
 export type BuildSnapshotOptions = {
   now?: () => Date;
   priceCache?: PriceCache;
+  /** Сколько раз пробовать Источник, прежде чем счесть его недоступным. */
+  attempts?: number;
+  baseDelayMs?: number;
+  sleep?: Sleep;
+  /** Общий предельный срок на всю сборку. */
+  deadlineMs?: number;
 };
 
-async function readNativeAmount(
-  network: NetworkConfig,
-  address: string,
-  transport: Transport,
-): Promise<bigint> {
-  const response = (await transport(network.rpcUrl, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "eth_getBalance",
-      params: [address, "latest"],
-    }),
-  })) as { result?: string };
+type SourceResult =
+  | { ok: true; source: Source; readings: Reading[] }
+  | { ok: false; source: Source; reason: string };
 
-  if (typeof response.result !== "string") {
-    throw new Error(`Узел ${network.id} не вернул количество нативной монеты`);
+async function readSource(
+  source: Source,
+  transport: Transport,
+  signal: AbortSignal,
+  retry: { attempts: number; baseDelayMs: number; sleep: Sleep },
+): Promise<SourceResult> {
+  try {
+    const readings = await withDeadline(
+      withRetry(() => source.read({ transport, signal }), retry),
+      signal,
+    );
+    return { ok: true, source, readings };
+  } catch (cause) {
+    return { ok: false, source, reason: cause instanceof Error ? cause.message : String(cause) };
   }
-  return BigInt(response.result);
 }
 
-/**
- * Дозаполняет кэш цен одним обращением на все недостающие Активы.
- * Отсутствие цены не запоминается: иначе неудача источника цен замерла бы
- * в кэше на минуту и следующее обновление её бы не переспросило.
- */
 async function fillPriceCache(
   coingeckoIds: string[],
   transport: Transport,
   cache: PriceCache,
   nowMs: number,
+  signal: AbortSignal,
 ): Promise<void> {
   const missing = [...new Set(coingeckoIds)].filter((id) => {
     const cached = cache.get(id);
@@ -61,6 +64,7 @@ async function fillPriceCache(
 
   const response = (await transport(
     `https://api.coingecko.com/api/v3/simple/price?ids=${missing.join(",")}&vs_currencies=usd`,
+    { signal },
   )) as Record<string, { usd?: number } | undefined>;
 
   for (const id of missing) {
@@ -78,36 +82,68 @@ export async function buildSnapshot(
 ): Promise<Snapshot> {
   const now = options.now ?? (() => new Date());
   const priceCache = options.priceCache ?? createPriceCache();
+  const retry = {
+    attempts: options.attempts ?? 3,
+    baseDelayMs: options.baseDelayMs ?? 250,
+    sleep: options.sleep ?? realSleep,
+  };
   const at = now();
 
-  const amounts: { network: NetworkConfig; amount: bigint }[] = [];
-  for (const network of config.networks) {
-    amounts.push({ network, amount: await readNativeAmount(network, config.evmAddress, transport) });
+  const controller = new AbortController();
+  const deadline = setTimeout(() => controller.abort(), options.deadlineMs ?? 20_000);
+
+  try {
+    const results: SourceResult[] = [];
+    for (const source of listSources(config)) {
+      results.push(await readSource(source, transport, controller.signal, retry));
+    }
+
+    const unavailableSources: Unavailable[] = results
+      .filter((result) => !result.ok)
+      .map((result) => ({
+        sourceId: result.source.id,
+        title: result.source.title,
+        reason: result.ok ? "" : result.reason,
+      }));
+
+    const read = results.flatMap((result) =>
+      result.ok ? result.readings.map((reading) => ({ source: result.source, reading })) : [],
+    );
+
+    // Цены запрашиваются одним обращением на все прочитанные Активы.
+    try {
+      await fillPriceCache(
+        read.map(({ reading }) => reading.asset.coingeckoId),
+        transport,
+        priceCache,
+        at.getTime(),
+        controller.signal,
+      );
+    } catch {
+      // Недоступность источника цен не делает Источники недоступными:
+      // Холдинги остаются в Снимке с количеством и без стоимости.
+    }
+
+    const holdings: Holding[] = read.map(({ source, reading }) => {
+      const priceUsd = priceCache.get(reading.asset.coingeckoId)?.priceUsd;
+      return {
+        sourceId: source.id,
+        sourceKind: source.kind,
+        address: reading.address,
+        asset: reading.asset,
+        amount: reading.amount,
+        priceUsd,
+        valueUsd:
+          priceUsd === undefined
+            ? undefined
+            : toDecimalNumber(reading.amount, reading.asset.decimals) * priceUsd,
+      };
+    });
+
+    const totalValueUsd = holdings.reduce((total, holding) => total + (holding.valueUsd ?? 0), 0);
+
+    return { at, holdings, totalValueUsd, unavailableSources };
+  } finally {
+    clearTimeout(deadline);
   }
-
-  await fillPriceCache(
-    amounts.map(({ network }) => network.nativeAsset.coingeckoId),
-    transport,
-    priceCache,
-    at.getTime(),
-  );
-
-  const holdings: Holding[] = amounts.map(({ network, amount }) => {
-    const priceUsd = priceCache.get(network.nativeAsset.coingeckoId)?.priceUsd;
-    return {
-      sourceId: network.id,
-      address: config.evmAddress,
-      asset: network.nativeAsset,
-      amount,
-      priceUsd,
-      valueUsd:
-        priceUsd === undefined
-          ? undefined
-          : toDecimalNumber(amount, network.nativeAsset.decimals) * priceUsd,
-    };
-  });
-
-  const totalValueUsd = holdings.reduce((total, holding) => total + (holding.valueUsd ?? 0), 0);
-
-  return { at, holdings, totalValueUsd };
 }

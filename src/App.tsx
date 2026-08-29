@@ -48,6 +48,15 @@ export function App() {
       {snapshot !== undefined && (
         <>
           <p>{formatUsd(snapshot.totalValueUsd)}</p>
+
+          {snapshot.unavailableSources.length > 0 && (
+            <p role="alert">
+              Данные неполные: не ответили{" "}
+              {snapshot.unavailableSources.map((source) => source.title).join(", ")}. Показанная
+              сумма занижена.
+            </p>
+          )}
+
           <p>Снимок собран {snapshot.at.toLocaleString("ru-RU")}</p>
         </>
       )}
