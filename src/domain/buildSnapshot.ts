@@ -95,7 +95,7 @@ export async function buildSnapshot(
     );
 
     const holdings: Holding[] = read.map(({ source, reading }) => {
-      const priceUsd = priceOf(priceCache, reading.asset.price);
+      const priceUsd = priceOf(priceCache, reading.asset.price, at.getTime());
       return {
         sourceId: source.id,
         sourceTitle: source.title,

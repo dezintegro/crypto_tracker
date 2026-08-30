@@ -317,6 +317,27 @@ describe("applyWatchlist", () => {
 });
 
 describe("watchlistFromConfig", () => {
+  it("не берёт в зерно один Адрес дважды, записанный по-разному", () => {
+    // Зерно — единственный путь, минующий проверку при заведении вручную.
+    // Повтор в нём доезжает до Источников и удваивает деньги при чистой
+    // Полноте, поэтому правило «Адрес уже объявлен» должно работать и здесь.
+    const seeded = watchlistFromConfig({
+      evmAddresses: [
+        { address: "0x1111111111111111111111111111111111111111", wallet: "холодный" },
+        { address: "0x1111111111111111111111111111111111111111".toUpperCase().replace("0X", "0x") },
+      ],
+      tronAddresses: [
+        { address: "TMuA6YqfCeX8EhbfYEg5y7S4DqzSJireY9" },
+        { address: "4182dd6b9966724ae2fdc79b416c7588da67ff1b35" },
+      ],
+      networks: [],
+    });
+
+    expect(seeded.entries.map((entry) => entry.family)).toEqual(["evm", "tron"]);
+    // Побеждает первая запись: у неё ярлык, и она объявлена раньше.
+    expect(seeded.entries[0]!.wallet).toBe("холодный");
+  });
+
   it("берёт из файла Адреса всех семейств вместе с ярлыками и перп-дексами", () => {
     const seeded = watchlistFromConfig({
       ...baseConfig,

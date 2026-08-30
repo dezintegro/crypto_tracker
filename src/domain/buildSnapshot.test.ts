@@ -285,6 +285,73 @@ describe("buildSnapshot", () => {
       expect(requests.filter((url) => url.includes(PRICES))).toHaveLength(2);
     });
 
+    it("не выдаёт устаревшую цену за свежую, когда источник цен отказал", async () => {
+      // Кэш живёт всю сессию браузера. Если срок цены вышел, а источник цен
+      // не ответил, старое число обязано перестать использоваться: иначе при
+      // обвале Портфель замирает на вчерашних ценах, а Снимок называет себя
+      // полным. Заниженная сумма никогда не показывается как полная.
+      let priceKnown = true;
+      const transport = fakeTransport({
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
+        [PRICES]: () => {
+          if (!priceKnown) {
+            throw new Error("CoinGecko исчерпал лимит");
+          }
+          return { ethereum: { usd: 2000 } };
+        },
+      });
+      const priceCache = createPriceCache();
+      let now = new Date("2026-01-01T00:00:00Z");
+
+      const fresh = await buildSnapshot(config, transport, { now: () => now, priceCache });
+      expect(fresh.holdings[0]!.valueUsd).toBe(3000);
+
+      priceKnown = false;
+      now = new Date("2026-01-01T01:00:00Z");
+      const stale = await buildSnapshot(config, transport, {
+        now: () => now,
+        priceCache,
+        attempts: 1,
+      });
+
+      expect(stale.holdings[0]!.priceUsd).toBeUndefined();
+      expect(stale.holdings[0]!.valueUsd).toBeUndefined();
+      expect(stale.totalValueUsd).toBe(0);
+      expect(stale.unpricedAssets).toEqual(["ETH"]);
+    });
+
+    it("не принимает ноль за цену", async () => {
+      // Ровно та проверка, что стоит на пути Lighter: оценить средства в ноль
+      // хуже, чем честно оставить их без стоимости. Ноль вычёл бы Актив
+      // из суммы, не оставив следа в Полноте.
+      const snapshot = await buildSnapshot(
+        config,
+        fakeTransport({
+          "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
+          [PRICES]: { ethereum: { usd: 0 } },
+        }),
+      );
+
+      expect(snapshot.holdings[0]!.valueUsd).toBeUndefined();
+      expect(snapshot.unpricedAssets).toEqual(["ETH"]);
+    });
+
+    it("не принимает null за цену", async () => {
+      // JSON отдаёт null там, где тип обещает число: каст его не ловит,
+      // а умножение на null даёт ноль. Стабильный Актив при этом ещё
+      // и закричал бы об отвязке на все сто процентов.
+      const snapshot = await buildSnapshot(
+        config,
+        fakeTransport({
+          "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
+          [PRICES]: { ethereum: { usd: null } },
+        }),
+      );
+
+      expect(snapshot.holdings[0]!.valueUsd).toBeUndefined();
+      expect(snapshot.unpricedAssets).toEqual(["ETH"]);
+    });
+
     it("не запоминает отсутствие цены как цену", async () => {
       let priceKnown = false;
       const transport = fakeTransport({
@@ -1288,6 +1355,34 @@ describe("Hyperliquid", () => {
     expect(snapshot.holdings.map((holding) => holding.account)).toEqual(["перп", "спот"]);
   });
 
+  it("не читает повторённый Адрес дважды, когда Адреса перп-дексов не заданы явно", async () => {
+    // Ветка по умолчанию — рабочая: перп-дексные Адреса задаются, только
+    // если владелец отметил хоть один галкой. Повтор здесь удвоил бы деньги
+    // при формально полном Снимке, и разрез по Адресу слил бы две записи
+    // в одну строку с удвоенной стоимостью — без единой пометки.
+    const snapshot = await buildSnapshot(
+      {
+        evmAddresses: [
+          { address: evmAddress, wallet: "холодный" },
+          { address: evmAddress.toUpperCase().replace("0X", "0x"), wallet: "торговый" },
+        ],
+        networks: [],
+        perpDexes: { hyperliquid: true },
+      },
+      perpTransport({
+        clearinghouseState: { marginSummary: { accountValue: "100.0" } },
+        meta: perpMeta,
+        spotMeta,
+        spotClearinghouseState: { balances: [] },
+        [PRICES]: { "usd-coin": { usd: 1 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toHaveLength(1);
+    expect(snapshot.totalValueUsd).toBe(100);
+  });
+
   it("не создаёт Холдинг из пустого перп-счёта", async () => {
     const snapshot = await buildSnapshot(
       onlyHyperliquid,
@@ -1579,6 +1674,36 @@ describe("Lighter", () => {
   function accounts(...list: ReturnType<typeof account>[]) {
     return { code: 200, total: list.length, accounts: list };
   }
+
+  it("не считает нулём остаток, пришедший не строкой", async () => {
+    // «Не строка» значит «ответ не разобран», а не «нуль»: молчаливый ноль
+    // убрал бы из суммы весь остаток при формально полном Снимке. У соседнего
+    // Hyperliquid этот барьер стоит, у Lighter его не было.
+    const snapshot = await buildSnapshot(
+      onlyLighter,
+      perpTransport({
+        "/account": accounts({
+          ...account([{ asset_id: 3, balance: "0.000000" }]),
+          assets: [
+            {
+              symbol: "",
+              asset_id: 3,
+              balance: 100,
+              locked_balance: 0,
+              margin_balance: 0,
+              margin_mode: "disabled",
+            },
+          ],
+        } as unknown as ReturnType<typeof account>),
+        assetDetails,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources).toHaveLength(1);
+    expect(snapshot.unavailableSources[0]!.reason).toContain("Lighter отдал остаток");
+  });
 
   it("суммирует остатки всех аккаунтов Адреса, а не только первого", async () => {
     const snapshot = await buildSnapshot(
@@ -2555,6 +2680,37 @@ describe("Tron", () => {
 
     expect(snapshot.holdings[0]!.priceUsd).toBe(0.999977);
     expect(snapshot.unpricedAssets).toEqual([]);
+  });
+
+  it("не читает один Адрес дважды, записанный в base58 и в hex", async () => {
+    // Обе записи документированы как допустимые, и обе приводятся к одному
+    // ownerHex. Повтор удвоил бы TRX и каждый TRC20 при формально полном
+    // Снимке — а в разрезе по Адресу дал бы две строки с одними деньгами.
+    const asked: string[] = [];
+
+    const snapshot = await buildSnapshot(
+      {
+        ...onlyTron,
+        tronAddresses: [{ address: tronAddress }, { address: ownerHex }],
+      },
+      async (url, init) => {
+        if (url.includes(PRICES)) {
+          return { tron: { usd: 0.3 }, tether: { usd: 1 } };
+        }
+        if (url.includes("/v1/accounts/")) {
+          asked.push(url.slice(url.lastIndexOf("/") + 1));
+          return account({ balance: 1_000_000 });
+        }
+        const owner = (JSON.parse(init!.body!) as { owner_address: string }).owner_address;
+        asked.push(`balanceOf ${owner}`);
+        return balanceOf(3_100_000n);
+      },
+      noWait,
+    );
+
+    expect(asked).toEqual([ownerHex, `balanceOf ${ownerHex}`]);
+    expect(snapshot.holdings.map((holding) => holding.asset.symbol)).toEqual(["TRX", "USDT"]);
+    expect(snapshot.totalValueUsd).toBeCloseTo(0.3 + 3.1, 10);
   });
 
   it("читает несколько Адресов одним Источником", async () => {

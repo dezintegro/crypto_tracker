@@ -30,7 +30,16 @@ export function priceKey(ref: FetchedPriceRef): string {
     : `contract:${ref.platform}:${ref.contract.toLowerCase()}`;
 }
 
-export function priceOf(cache: PriceCache, ref: PriceRef): number | undefined {
+/**
+ * Цена Актива на момент сборки Снимка. Срок проверяется ЗДЕСЬ, а не только
+ * при дозаполнении кэша: кэш живёт всю сессию браузера, и если срок вышел,
+ * а источник цен не ответил, старое число обязано перестать использоваться.
+ *
+ * Иначе получается худший из возможных ответов: при обвале Портфель замирает
+ * на вчерашних ценах, Полнота чиста, и заниженная сумма выглядит полной.
+ * Просроченная цена — это отсутствие цены, и Актив уходит в unpricedAssets.
+ */
+export function priceOf(cache: PriceCache, ref: PriceRef, nowMs: number): number | undefined {
   // Цена, известная без запроса, мимо кэша: спрашивать нечего и устаревать нечему.
   if (ref.kind === "fixed") {
     return ref.priceUsd;
@@ -39,7 +48,23 @@ export function priceOf(cache: PriceCache, ref: PriceRef): number | undefined {
   if (ref.kind === "unknown") {
     return undefined;
   }
-  return cache.get(priceKey(ref))?.priceUsd;
+  const cached = cache.get(priceKey(ref));
+  if (cached === undefined || nowMs - cached.fetchedAtMs >= PRICE_TTL_MS) {
+    return undefined;
+  }
+  return cached.priceUsd;
+}
+
+/**
+ * Годится ли ответ источника цен на роль цены. Ноль не годится: оценить
+ * средства в ноль хуже, чем честно оставить их без стоимости — ноль вычел бы
+ * Актив из суммы, не оставив следа в Полноте. То же с null, который JSON
+ * отдаёт там, где тип обещает число: каст его не ловит, умножение на него
+ * даёт ноль, а Стабильный актив вдобавок закричал бы об отвязке на сто
+ * процентов. Та же проверка стоит на пути Lighter и по той же причине.
+ */
+function isUsablePrice(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value > 0;
 }
 
 /**
@@ -93,7 +118,7 @@ export async function fillPriceCache(
       )) as Record<string, { usd?: number } | undefined>;
       for (const id of coinIds) {
         const priceUsd = response[id]?.usd;
-        if (priceUsd !== undefined) {
+        if (isUsablePrice(priceUsd)) {
           cache.set(priceKey({ kind: "coin", id }), { priceUsd, fetchedAtMs: nowMs });
         }
       }
@@ -116,7 +141,7 @@ export async function fillPriceCache(
       );
       for (const contract of contracts) {
         const priceUsd = byContract.get(contract.toLowerCase())?.usd;
-        if (priceUsd !== undefined) {
+        if (isUsablePrice(priceUsd)) {
           cache.set(priceKey({ kind: "contract", platform, contract }), {
             priceUsd,
             fetchedAtMs: nowMs,

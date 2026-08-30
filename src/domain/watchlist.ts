@@ -463,8 +463,17 @@ export function watchlistFromConfig(config: Config): Watchlist {
     perp !== undefined && perp.some((marked) => marked.toLowerCase() === address.toLowerCase());
 
   const entries: WatchedEntry[] = [];
+  // Тождественность — та же, что отбивает повтор при заведении вручную.
+  // Зерно из файла — единственный путь, минующий ту проверку, и повтор в нём
+  // доезжает до Источников: деньги считаются дважды при чистой Полноте.
+  const seen = new Set<string>();
   const take = (family: Family, addresses: WatchedAddress[] | undefined): void => {
     for (const entry of addresses ?? []) {
+      const identity = `${family}:${addressIdentity(family, entry.address)}`;
+      if (seen.has(identity)) {
+        continue;
+      }
+      seen.add(identity);
       entries.push({
         family,
         address: entry.address,

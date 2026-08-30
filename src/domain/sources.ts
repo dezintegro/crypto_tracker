@@ -4,6 +4,7 @@ import { toMinorUnits, toMinorUnitsFromText } from "./decimal";
 import { withRetry, type Sleep } from "./retry";
 import { associatedTokenAddress, decodeSolanaAddress } from "./solanaAddress";
 import { tonRawAddress } from "./tonAddress";
+import { addressIdentity, type Family } from "./watchlist";
 import type {
   Asset,
   Config,
@@ -1314,6 +1315,10 @@ const HYPERLIQUID_INFO = "https://api.hyperliquid.xyz/info";
 const HYPERLIQUID_COIN_IDS: Record<string, string> = {
   USDC: "usd-coin",
   USDT0: "usdt0",
+  // Регистр входной: Hyperliquid называет Ethena USDe символом USDE.
+  // Актив живёт в споте под индексом 235; строки не было, хотя обе соседние
+  // таблицы про то же семейство его знают, — Актив уходил без цены.
+  USDE: "ethena-usde",
   USDH: "usdh-2",
   HYPE: "hyperliquid",
   PURR: "purr-2",
@@ -1710,6 +1715,16 @@ function lighterSource(addresses: WatchedAddress[], stableSymbols: string[]): So
             if (typeof id !== "number") {
               throw new Error("Lighter отдал остаток без asset_id");
             }
+            // Барьер до проверки на нуль, а не после: isZeroText считает
+            // нулём любое не-строковое значение, и без него смена
+            // сериализации на числа JSON молча убрала бы из суммы весь
+            // остаток при формально полном Снимке. У Hyperliquid такой
+            // барьер стоит на том же месте и по той же причине.
+            for (const part of [asset.balance, asset.locked_balance, asset.margin_balance]) {
+              if (typeof part !== "string") {
+                throw new Error(`Lighter отдал остаток Актива ${id} не строкой`);
+              }
+            }
             // Нулевая запись в Снимок всё равно не попадёт — описание не нужно.
             if (
               isZeroText(asset.balance) &&
@@ -1779,21 +1794,15 @@ function lighterSource(addresses: WatchedAddress[], stableSymbols: string[]): So
  * Тождественность своя в каждом семействе: у EVM регистр — это контрольная
  * сумма, а один TON-Адрес пишется тремя разными строками.
  */
-function dedupeAddresses(
-  entries: WatchedAddress[],
-  identity: (address: string) => string,
-): WatchedAddress[] {
+function dedupeAddresses(entries: WatchedAddress[], family: Family): WatchedAddress[] {
   const seen = new Set<string>();
   const unique: WatchedAddress[] = [];
   for (const entry of entries) {
-    let key: string;
-    try {
-      key = identity(entry.address);
-    } catch {
-      // Нечитаемая запись оставляется как есть: пусть о ней скажет читалка,
-      // у которой хватит слов на внятную причину.
-      key = entry.address;
-    }
+    // Тождественность берётся ТА ЖЕ, которой Список отбивает повтор при
+    // заведении. Своя копия правила здесь однажды уже разъехалась: сравнение
+    // сырых строк пропускало один Адрес Tron в двух записях, base58 и hex,
+    // и деньги считались дважды при чистой Полноте.
+    const key = addressIdentity(family, entry.address);
     if (seen.has(key)) {
       continue;
     }
@@ -1802,9 +1811,6 @@ function dedupeAddresses(
   }
   return unique;
 }
-
-const sameString = (address: string): string => address;
-const lowercased = (address: string): string => address.toLowerCase();
 
 /**
  * Источник, объявленный владельцем, но опрашивать который не о ком.
@@ -1823,8 +1829,10 @@ function misconfiguredSource(id: string, title: string, kind: SourceKind, reason
 
 function perpDexAddresses(config: Config): WatchedAddress[] {
   const declared = config.perpDexes?.addresses;
+  // Дедупликация нужна ОБЕИМ веткам. Эта — рабочая по умолчанию: явный
+  // список появляется, только когда владелец отметил хоть один Адрес галкой.
   if (declared === undefined) {
-    return config.evmAddresses;
+    return dedupeAddresses(config.evmAddresses, "evm");
   }
   return dedupeAddresses(
     declared.map((address) => {
@@ -1836,7 +1844,7 @@ function perpDexAddresses(config: Config): WatchedAddress[] {
     // не лежит. Ярлыка Кошелька у такого Адреса просто нет.
       return known ?? { address };
     }),
-    lowercased,
+    "evm",
   );
 }
 
@@ -1859,13 +1867,13 @@ export function listSources(config: Config): Source[] {
       ? []
       : config.networks
           .filter((network) => network.enabled !== false)
-          .map((network) => evmSource(network, dedupeAddresses(config.evmAddresses, lowercased)));
+          .map((network) => evmSource(network, dedupeAddresses(config.evmAddresses, "evm")));
 
   // Пустой список Адресов означает выключенный Источник: его нет в списке вовсе,
   // поэтому blockstream не спрашивается и Полнота от этого не страдает.
   const bitcoinAddresses = config.bitcoinAddresses ?? [];
   if (bitcoinAddresses.length > 0) {
-    sources.push(bitcoinSource(dedupeAddresses(bitcoinAddresses, sameString)));
+    sources.push(bitcoinSource(dedupeAddresses(bitcoinAddresses, "bitcoin")));
   }
 
   // Пустой список Адресов означает выключенный Источник: TronGrid не
@@ -1873,7 +1881,7 @@ export function listSources(config: Config): Source[] {
   // Tron не EVM-Сеть, и EVM-Адреса ей не подходят.
   const tronAddresses = config.tronAddresses ?? [];
   if (tronAddresses.length > 0) {
-    sources.push(tronSource(dedupeAddresses(tronAddresses, sameString), config.tronTokens ?? []));
+    sources.push(tronSource(dedupeAddresses(tronAddresses, "tron"), config.tronTokens ?? []));
   }
 
   // Пустой список Адресов означает выключенный Источник: узел Solana не
@@ -1881,7 +1889,7 @@ export function listSources(config: Config): Source[] {
   // Solana не EVM-Сеть, и EVM-Адреса ей не подходят.
   const solanaAddresses = config.solanaAddresses ?? [];
   if (solanaAddresses.length > 0) {
-    sources.push(solanaSource(dedupeAddresses(solanaAddresses, sameString), config.solanaTokens ?? []));
+    sources.push(solanaSource(dedupeAddresses(solanaAddresses, "solana"), config.solanaTokens ?? []));
   }
 
   // Пустой список Адресов означает выключенный Источник: toncenter не
@@ -1889,7 +1897,7 @@ export function listSources(config: Config): Source[] {
   // TON не EVM-Сеть, и EVM-Адреса ей не подходят.
   const tonAddresses = config.tonAddresses ?? [];
   if (tonAddresses.length > 0) {
-    sources.push(tonSource(dedupeAddresses(tonAddresses, (address) => tonRawAddress(address, "Адрес TON")), config.tonTokens ?? []));
+    sources.push(tonSource(dedupeAddresses(tonAddresses, "ton"), config.tonTokens ?? []));
   }
 
   // Незаданный остаток означает выключенный Источник: его нет в списке вовсе,
