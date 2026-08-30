@@ -341,19 +341,23 @@ th.num {
   color: var(--ink-dim);
 }
 
-/* ─── разрез по Активу ─── */
+/* ─── раскрываемые строки разрезов ─── */
 
-.asset {
+/* Строка любого разреза, которая раскрывается: Актив, Источник, Адрес.
+   Класс общий, потому что оформление у них одно, а называть строку
+   Источника «активом» значило бы разойтись с глоссарием. */
+
+.fold {
   border-bottom: 1px solid var(--line);
 }
 
-.asset:last-child {
+.fold:last-child {
   border-bottom: none;
 }
 
 /* Раскрытие рисуется своим значком: display:grid убирает штатный маркер
    у summary, и строка осталась бы без признака того, что она раскрывается. */
-.asset summary {
+.fold summary {
   display: grid;
   /* Пять колонок: маркер, название с подписями, количество, стоимость, доля.
      Количество добавилось вместе с историей «видеть количество, а не только
@@ -367,16 +371,16 @@ th.num {
   font-variant-numeric: tabular-nums;
 }
 
-.asset summary::-webkit-details-marker {
+.fold summary::-webkit-details-marker {
   display: none;
 }
 
-.asset summary::before {
+.fold summary::before {
   content: "▸";
   color: var(--ink-dim);
 }
 
-.asset[open] summary::before {
+.fold[open] summary::before {
   content: "▾";
 }
 
@@ -423,19 +427,42 @@ th.num {
 }
 
 /* Подпись Источниками у одноимённых строк разреза по Активу. */
-.asset summary .amount {
+.fold summary .amount {
   color: var(--ink-dim);
   white-space: nowrap;
 }
 
-.asset summary .share {
+.fold summary .share {
   text-align: right;
   color: var(--ink-dim);
 }
 
-.asset .where {
+.fold .where {
   margin-left: 0.5rem;
   font-size: 0.78rem;
-  color: var(--muted, #6b7280);
+  color: var(--ink-dim);
   font-weight: 400;
+}
+
+/* ─── разрез по Адресу и раскрытие Источников ─── */
+
+/* У строк Источника и Адреса нет сводного количества: колонок четыре,
+   а не пять. Отдельная сетка честнее пустой ячейки на её месте. */
+.fold.no-amount summary {
+  grid-template-columns: 14px minmax(0, 1fr) auto 4.5rem;
+}
+
+/* Ярлык Кошелька стоит рядом с сокращённым Адресом, а не вместо него:
+   полный Адрес доступен в title, а ярлык только подписывает его. Человеческое
+   слово читается сильнее шестнадцатеричных цифр рядом с ним. */
+.wallet {
+  color: var(--ink);
+}
+
+/* В каких Источниках Адрес набрался: одна строка разреза собрана из шести Сетей. */
+.in-sources {
+  margin: 0 0 8px;
+  padding-left: 18px;
+  font-size: 12px;
+  color: var(--ink-dim);
 }

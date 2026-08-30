@@ -94,6 +94,85 @@ function sliceOf<Row>(snapshot: Snapshot, rows: Row[]): Slice<Row> {
   };
 }
 
+// ─────────── Общее: место Холдинга внутри строки разреза ───────────
+
+/**
+ * Одно место: тот же Холдинг, увиденный из строки разреза. Общая часть всех
+ * раскрытий — по Источнику, по Активу и по Адресу, — потому что вопрос
+ * у них один и тот же: из чего строка набралась. Три одинаковых записи
+ * разъехались бы при первом же новом поле.
+ *
+ * Место всегда несёт Адрес: гранулярность нужна в каждом разрезе, а не только
+ * во вкладке «По Адресу» — иначе владелец с холодным и торговым Кошельком
+ * в одной Сети видит их слипшимися в одну строку.
+ */
+export type AssetPlace = {
+  sourceId: string;
+  sourceTitle: string;
+  sourceKind: SourceKind;
+  /** У биржи Адреса нет: пустая строка вместо него была бы неправдой. */
+  address?: string;
+  /**
+   * Ярлык Кошелька этого Адреса, если владелец его дал: раскрытие подписывает
+   * Адреса им, а не шестнадцатеричными цифрами. Берётся из Холдинга —
+   * заглядывать за ним в конфигурацию значило бы досчитывать разрез.
+   */
+  wallet?: string;
+  /** Ключ несёт Источник: количества из разных Источников не складываются. */
+  assetKey: string;
+  symbol: string;
+  /** Целое число в минимальных единицах Актива (ADR-0003). */
+  amount: bigint;
+  decimals: number;
+  priceUsd: number | undefined;
+  valueUsd: number | undefined;
+};
+
+function placeOf(holding: Holding): AssetPlace {
+  return {
+    sourceId: holding.sourceId,
+    sourceTitle: holding.sourceTitle,
+    sourceKind: holding.sourceKind,
+    ...(holding.address === undefined ? {} : { address: holding.address }),
+    ...(holding.wallet === undefined ? {} : { wallet: holding.wallet }),
+    assetKey: holding.asset.key,
+    symbol: holding.asset.symbol,
+    amount: holding.amount,
+    decimals: holding.asset.decimals,
+    priceUsd: holding.priceUsd,
+    valueUsd: holding.valueUsd,
+  };
+}
+
+/** Места раскрытия: сперва самые дорогие — раскрытие отвечает на «где основное». */
+function byPlaceValueDesc(a: AssetPlace, b: AssetPlace): number {
+  return (b.valueUsd ?? 0) - (a.valueUsd ?? 0);
+}
+
+/**
+ * Экономическая тождественность Актива: два Актива — один и тот же, если
+ * оцениваются по одной котировке. Именно это сводит USDC из шести Сетей
+ * в одну строку и одновременно НЕ даёт схлопнуть Активы, которые владелец
+ * развёл в конфигурации: у мостового USDC.e своя котировка, а у расписки
+ * Binance-Peg на BSC — своя, отличная от эмиссии Tether.
+ *
+ * Symbol для этого не годится: у восьми разных Активов конфигурации
+ * symbol одинаковый — «USDT».
+ */
+function assetIdentity(asset: Asset): string {
+  switch (asset.price.kind) {
+    case "coin":
+      return `coin:${asset.price.id}`;
+    case "contract":
+      return `contract:${asset.price.platform}:${asset.price.contract.toLowerCase()}`;
+    case "fixed":
+      return `fixed:${asset.price.priceUsd}`;
+    default:
+      // Актив без известной котировки не с чем отождествлять — остаётся собой.
+      return `asset:${asset.key}`;
+  }
+}
+
 // ─────────── Разрез 1: стабильные против волатильных ───────────
 
 export type StabilityGroup = "stable" | "volatile";
@@ -236,6 +315,12 @@ export type SourceRow = {
   kind: SourceKind;
   valueUsd: number;
   share: number;
+  /**
+   * Из чего Источник набрался: Актив, Адрес и количество на нём. Один
+   * Источник читает все Адреса Сети сразу, поэтому без раскрытия холодный
+   * и торговый Кошелёк в одной Сети слипались бы в одну строку.
+   */
+  places: AssetPlace[];
 };
 
 /**
@@ -256,52 +341,18 @@ export function bySource(snapshot: Snapshot): Slice<SourceRow> {
       kind: holding.sourceKind,
       valueUsd,
       share: shareOf(valueUsd, totalValueUsd),
+      places: [...(known?.places ?? []), placeOf(holding)],
     });
+  }
+
+  for (const row of rows.values()) {
+    row.places.sort(byPlaceValueDesc);
   }
 
   return sliceOf(snapshot, [...rows.values()].sort(byValueDesc));
 }
 
 // ─────────── Разрез 4: по Активу ───────────
-
-/**
- * Экономическая тождественность Актива: два Актива — один и тот же, если
- * оцениваются по одной котировке. Именно это сводит USDC из шести Сетей
- * в одну строку и одновременно НЕ даёт схлопнуть Активы, которые владелец
- * развёл в конфигурации: у мостового USDC.e своя котировка, а у расписки
- * Binance-Peg на BSC — своя, отличная от эмиссии Tether.
- *
- * Symbol для этого не годится: у восьми разных Активов конфигурации
- * symbol одинаковый — «USDT».
- */
-function assetIdentity(asset: Asset): string {
-  switch (asset.price.kind) {
-    case "coin":
-      return `coin:${asset.price.id}`;
-    case "contract":
-      return `contract:${asset.price.platform}:${asset.price.contract.toLowerCase()}`;
-    case "fixed":
-      return `fixed:${asset.price.priceUsd}`;
-    default:
-      // Актив без известной котировки не с чем отождествлять — остаётся собой.
-      return `asset:${asset.key}`;
-  }
-}
-
-/** Одно место Актива: тот же Холдинг, увиденный из строки разреза. */
-export type AssetPlace = {
-  sourceId: string;
-  sourceTitle: string;
-  sourceKind: SourceKind;
-  address?: string;
-  /** Ключ несёт Источник: количества из разных Источников не складываются. */
-  assetKey: string;
-  /** Целое число в минимальных единицах Актива (ADR-0003). */
-  amount: bigint;
-  decimals: number;
-  priceUsd: number | undefined;
-  valueUsd: number | undefined;
-};
 
 export type AssetRow = {
   /** Тождественность строки: symbol не уникален, ключом его брать нельзя. */
@@ -326,17 +377,7 @@ export function byAsset(snapshot: Snapshot): Slice<AssetRow> {
 
   const rows = new Map<string, AssetRow>();
   for (const holding of snapshot.holdings) {
-    const place: AssetPlace = {
-      sourceId: holding.sourceId,
-      sourceTitle: holding.sourceTitle,
-      sourceKind: holding.sourceKind,
-      ...(holding.address === undefined ? {} : { address: holding.address }),
-      assetKey: holding.asset.key,
-      amount: holding.amount,
-      decimals: holding.asset.decimals,
-      priceUsd: holding.priceUsd,
-      valueUsd: holding.valueUsd,
-    };
+    const place = placeOf(holding);
 
     const identity = assetIdentity(holding.asset);
     const known = rows.get(identity);
@@ -356,7 +397,7 @@ export function byAsset(snapshot: Snapshot): Slice<AssetRow> {
   }
 
   for (const row of rows.values()) {
-    row.places.sort((a, b) => (b.valueUsd ?? 0) - (a.valueUsd ?? 0));
+    row.places.sort(byPlaceValueDesc);
   }
 
   return sliceOf(snapshot, [...rows.values()].sort(byValueDesc));
@@ -364,4 +405,164 @@ export function byAsset(snapshot: Snapshot): Slice<AssetRow> {
 
 function byValueDesc(a: { valueUsd: number }, b: { valueUsd: number }): number {
   return b.valueUsd - a.valueUsd;
+}
+
+// ─────────── Разрез 5: по Адресу ───────────
+
+/**
+ * Ключ и название группы Холдингов, у которых Адреса нет вовсе: остаток
+ * на бирже вписан владельцем руками и ни на каком Адресе не лежит (ADR-0001).
+ *
+ * Такие Холдинги собираются в отдельную группу, а не выбрасываются и не
+ * получают пустую строку вместо Адреса: выбросить их значило бы показать
+ * сумму разреза меньше суммы Портфеля, а пустая строка утверждала бы Адрес,
+ * которого нет.
+ */
+export const NO_ADDRESS_KEY = "no-address";
+export const NO_ADDRESS_TITLE = "Источники без Адреса";
+
+/** Источник, в котором Адрес набрался, вместе с тем, сколько именно там лежит. */
+export type AddressSource = {
+  sourceId: string;
+  title: string;
+  kind: SourceKind;
+  valueUsd: number;
+};
+
+/** Актив на Адресе: та же тождественность, что и в разрезе по Активу. */
+export type AddressAsset = {
+  identity: string;
+  symbol: string;
+  stable: boolean;
+  valueUsd: number;
+  /** Доля от стоимости ЭТОГО Адреса, а не всего Портфеля. */
+  share: number;
+  hasUnpriced: boolean;
+  /** Где на Адресе Актив лежит и сколько его там: у каждой Сети своё число знаков. */
+  places: AssetPlace[];
+};
+
+export type AddressRow = {
+  /** Ключ строки: сам Адрес либо метка группы Источников без Адреса. */
+  key: string;
+  /**
+   * Отсутствует ровно у группы Источников без Адреса. Полный Адрес едет
+   * целиком: сокращать его — дело границы отображения, а не разреза.
+   */
+  address?: string;
+  /** Ярлык Кошелька: «холодный», «торговый». В подсчёт не входит (CONTEXT.md). */
+  wallet?: string;
+  /** Чем строка подписана, если ярлыка нет: сам Адрес либо название группы. */
+  title: string;
+  valueUsd: number;
+  share: number;
+  hasUnpriced: boolean;
+  /**
+   * В каких Источниках Адрес набрался, по убыванию стоимости. Отвечает на
+   * «где именно лежит»: один EVM-Адрес даёт ОДНУ строку разреза, и без этого
+   * списка было бы не видно, что она собрана из шести Сетей.
+   */
+  sources: AddressSource[];
+  /** Раскрытие: Активы на этом Адресе, по убыванию стоимости. */
+  assets: AddressAsset[];
+};
+
+/**
+ * Стоимость каждого Адреса с его ярлыком Кошелька — «где именно что лежит».
+ *
+ * Строка разреза — про АДРЕС, а не про пару Адрес—Источник: один EVM-Адрес
+ * объявляется однократно и проверяется во всех включённых EVM-Сетях
+ * (CONTEXT.md, «Адрес»), поэтому шесть Сетей дают шесть Холдингов, но одну
+ * строку. В каких Сетях она набралась, видно в раскрытии.
+ *
+ * Адреса сравниваются как строки, без канонизации: владелец объявляет Адрес
+ * в конфигурации однократно, и до Холдингов доезжает одна и та же запись.
+ * Канонизировать пришлось бы по-разному в каждом семействе (в TON один Адрес
+ * пишется тремя разными строками), а это отдельное решение — и оно уже нужно
+ * для того, чтобы отвергать повторы в конфигурации.
+ */
+export function byAddress(snapshot: Snapshot): Slice<AddressRow> {
+  const totalValueUsd = sumValue(snapshot.holdings);
+
+  // Группы собираются раздельно, а не общей картой с подставным ключом:
+  // ключ «без Адреса» в одной карте с настоящими Адресами — это ровно та
+  // пустая строка вместо Адреса, которой здесь быть не должно.
+  const grouped = new Map<string, Holding[]>();
+  const withoutAddress: Holding[] = [];
+  for (const holding of snapshot.holdings) {
+    if (holding.address === undefined) {
+      withoutAddress.push(holding);
+      continue;
+    }
+    const known = grouped.get(holding.address);
+    if (known === undefined) {
+      grouped.set(holding.address, [holding]);
+    } else {
+      known.push(holding);
+    }
+  }
+
+  const rows = [...grouped].map(([address, holdings]) =>
+    addressRow(address, holdings, totalValueUsd),
+  );
+  if (withoutAddress.length > 0) {
+    rows.push(addressRow(undefined, withoutAddress, totalValueUsd));
+  }
+
+  return sliceOf(snapshot, rows.sort(byValueDesc));
+}
+
+function addressRow(
+  address: string | undefined,
+  holdings: Holding[],
+  totalValueUsd: number,
+): AddressRow {
+  const valueUsd = sumValue(holdings);
+
+  // Ярлык берётся из Холдингов, а не из конфигурации: заглядывать в неё
+  // значило бы досчитывать разрез. У одного Адреса ярлык один, но перп-декс
+  // читается и по Адресу, не объявленному среди EVM-Адресов, — такой Холдинг
+  // приезжает без ярлыка, и подписать им строку всё равно можно.
+  const wallet = holdings.find((holding) => holding.wallet !== undefined)?.wallet;
+
+  const sources = new Map<string, AddressSource>();
+  const assets = new Map<string, AddressAsset>();
+  for (const holding of holdings) {
+    const source = sources.get(holding.sourceId);
+    sources.set(holding.sourceId, {
+      sourceId: holding.sourceId,
+      title: holding.sourceTitle,
+      kind: holding.sourceKind,
+      valueUsd: (source?.valueUsd ?? 0) + valueOf(holding),
+    });
+
+    const identity = assetIdentity(holding.asset);
+    const known = assets.get(identity);
+    const assetValueUsd = (known?.valueUsd ?? 0) + valueOf(holding);
+    assets.set(identity, {
+      identity,
+      symbol: holding.asset.symbol,
+      stable: (known?.stable ?? true) && holding.asset.stable,
+      valueUsd: assetValueUsd,
+      share: shareOf(assetValueUsd, valueUsd),
+      hasUnpriced: (known?.hasUnpriced ?? false) || holding.valueUsd === undefined,
+      places: [...(known?.places ?? []), placeOf(holding)],
+    });
+  }
+
+  for (const asset of assets.values()) {
+    asset.places.sort(byPlaceValueDesc);
+  }
+
+  return {
+    key: address ?? NO_ADDRESS_KEY,
+    ...(address === undefined ? {} : { address }),
+    ...(wallet === undefined ? {} : { wallet }),
+    title: wallet ?? address ?? NO_ADDRESS_TITLE,
+    valueUsd,
+    share: shareOf(valueUsd, totalValueUsd),
+    hasUnpriced: holdings.some((holding) => holding.valueUsd === undefined),
+    sources: [...sources.values()].sort(byValueDesc),
+    assets: [...assets.values()].sort(byValueDesc),
+  };
 }

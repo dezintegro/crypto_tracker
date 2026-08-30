@@ -32,7 +32,13 @@ async function readSource(
     const readings = await withDeadline(
       // Пауза приходит Источнику той же, что и ретраям: ритм запросов —
       // часть способа чтения, и тест не должен платить за него ожиданием.
-      withRetry(() => source.read({ transport, signal, sleep: retry.sleep }), retry),
+      withRetry(() => source.read({ transport, signal, sleep: retry.sleep }), {
+        ...retry,
+        // Источник с собственным ретраем перечитывать целиком нельзя:
+        // у читающего Адреса по очереди с выдержкой второй заход удваивает
+        // время и выбивает его из общего срока вместе со всеми Холдингами.
+        attempts: source.retriesInternally === true ? 1 : retry.attempts,
+      }),
       signal,
     );
     return { ok: true, source, readings };
@@ -95,6 +101,9 @@ export async function buildSnapshot(
         sourceTitle: source.title,
         sourceKind: source.kind,
         address: reading.address,
+        // Ярлык Кошелька едет с Холдингом, чтобы разрез мог подписать Адрес,
+        // не заглядывая в конфигурацию. В подсчёт он не входит.
+        wallet: reading.wallet,
         asset: reading.asset,
         amount: reading.amount,
         priceUsd,

@@ -1,7 +1,15 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { buildSnapshot, createPriceCache } from "./domain/buildSnapshot";
-import { byAsset, bySource, bySourceKind, byStability } from "./domain/slices";
-import type { AssetRow, Slice, SourceKindRow, SourceRow, StabilitySlice } from "./domain/slices";
+import { byAddress, byAsset, bySource, bySourceKind, byStability } from "./domain/slices";
+import type {
+  AddressRow,
+  AssetPlace,
+  AssetRow,
+  Slice,
+  SourceKindRow,
+  SourceRow,
+  StabilitySlice,
+} from "./domain/slices";
 import type { Snapshot } from "./domain/types";
 import { config, isUsingExampleConfig } from "./config";
 import { httpTransport } from "./transport";
@@ -12,7 +20,7 @@ import "./styles.css";
 const priceCache = createPriceCache();
 
 /** Разрезы, которые не помещаются на главный экран, живут вкладками. */
-type Tab = "source" | "asset";
+type Tab = "source" | "asset" | "address";
 
 export function App() {
   const [snapshot, setSnapshot] = useState<Snapshot | undefined>(undefined);
@@ -47,6 +55,7 @@ export function App() {
             sourceKind: bySourceKind(snapshot),
             source: bySource(snapshot),
             asset: byAsset(snapshot),
+            address: byAddress(snapshot),
           },
     [snapshot],
   );
@@ -128,12 +137,22 @@ export function App() {
               >
                 По Активу
               </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={tab === "address"}
+                onClick={() => setTab("address")}
+              >
+                По Адресу
+              </button>
             </div>
             <div className="tabpanel" role="tabpanel">
               {tab === "source" ? (
                 <Sources slice={slices.source} />
-              ) : (
+              ) : tab === "asset" ? (
                 <Assets slice={slices.asset} />
+              ) : (
+                <Addresses slice={slices.address} />
               )}
             </div>
           </section>
@@ -215,29 +234,59 @@ function SourceKinds({ slice }: { slice: Slice<SourceKindRow> }) {
   );
 }
 
-/** Разрез 3: стоимость каждого Источника. */
+/**
+ * Разрез 3: стоимость каждого Источника, с раскрытием до Адресов. Один
+ * Источник читает все Адреса своей Сети сразу, поэтому без раскрытия холодный
+ * и торговый Кошелёк в одной Сети читались бы одной слипшейся строкой.
+ */
 function Sources({ slice }: { slice: Slice<SourceRow> }) {
   if (slice.rows.length === 0) {
     return <p className="empty">Холдингов нет.</p>;
   }
 
   return (
-    <table>
-      <thead>
-        <tr>
-          <th>Источник</th>
-          <th className="num">Стоимость</th>
-          <th className="num">Доля</th>
-        </tr>
-      </thead>
+    <div>
+      {slice.rows.map((row) => (
+        <details className="fold no-amount" key={row.sourceId}>
+          <summary>
+            <span>
+              <span className="symbol">{row.title}</span>{" "}
+              <span className="kind-tag">{kindTitle(row.kind)}</span>
+            </span>
+            <span className="value">{formatUsd(row.valueUsd)}</span>
+            <span className="share">{formatShare(row.share)}</span>
+          </summary>
+
+          <Places places={row.places} />
+        </details>
+      ))}
+    </div>
+  );
+}
+
+/**
+ * Раскрытие строки: из чего она набралась. Адрес виден в каждой строке —
+ * гранулярность нужна во всех разрезах, а не только во вкладке «По Адресу».
+ */
+function Places({ places }: { places: AssetPlace[] }) {
+  return (
+    <table className="places">
       <tbody>
-        {slice.rows.map((row) => (
-          <tr key={row.sourceId}>
+        {places.map((place) => (
+          // Ключ несёт и Адрес: один Актив одной Сети лежит на нескольких
+          // Адресах владельца, и без Адреса строки были бы неразличимы.
+          <tr key={`${place.sourceId}:${place.assetKey}:${place.address ?? ""}`}>
             <td>
-              {row.title} <span className="kind-tag">{kindTitle(row.kind)}</span>
+              {place.sourceTitle} <span className="kind-tag">{kindTitle(place.sourceKind)}</span>
+              {/* Адрес виден в каждой строке раскрытия, а не только во вкладке «По Адресу». */}
+              <AddressLabel address={place.address} wallet={place.wallet} />
             </td>
-            <td className="num">{formatUsd(row.valueUsd)}</td>
-            <td className="num">{formatShare(row.share)}</td>
+            <td className="amount">
+              {formatAmount(place.amount, place.decimals)} {place.symbol}
+            </td>
+            <td className="value">
+              {place.valueUsd === undefined ? "без цены" : formatUsd(place.valueUsd)}
+            </td>
           </tr>
         ))}
       </tbody>
@@ -246,10 +295,69 @@ function Sources({ slice }: { slice: Slice<SourceRow> }) {
 }
 
 /**
- * Разрез 4: один Актив из нескольких Источников — одной строкой. Складывается
- * стоимость: она в Базовой валюте и общая. Количества показываются по местам,
- * каждое со своим числом знаков (подробности — в slices.ts).
+ * Разрез 5: стоимость каждого Адреса. Строка — про Адрес, а не про пару
+ * Адрес—Источник: один EVM-Адрес во всех шести Сетях даёт одну строку,
+ * а в каких Сетях он набрался, видно в раскрытии.
  */
+function Addresses({ slice }: { slice: Slice<AddressRow> }) {
+  if (slice.rows.length === 0) {
+    return <p className="empty">Холдингов нет.</p>;
+  }
+
+  return (
+    <div>
+      {slice.rows.map((row) => (
+        <details className="fold no-amount" key={row.key}>
+          <summary>
+            <span>
+              {row.wallet === undefined ? (
+                // Без ярлыка строка подписана самим Адресом; у группы
+                // Источников без Адреса — её честным названием.
+                <span className="symbol" title={row.address}>
+                  {row.address === undefined ? row.title : shortAddress(row.address)}
+                </span>
+              ) : (
+                <>
+                  <span className="symbol">{row.wallet}</span>
+                  <AddressLabel address={row.address} />
+                </>
+              )}
+              {row.hasUnpriced && <span className="tag">часть без цены</span>}
+            </span>
+            <span className="value">{formatUsd(row.valueUsd)}</span>
+            <span className="share">{formatShare(row.share)}</span>
+          </summary>
+
+          {/* Где Адрес набрался: одна строка разреза собрана из шести Сетей. */}
+          <p className="in-sources">
+            {row.sources
+              .map((source) => `${source.title} — ${formatUsd(source.valueUsd)}`)
+              .join(" · ")}
+          </p>
+
+          <table className="places">
+            <tbody>
+              {row.assets.map((asset) => (
+                <tr key={asset.identity}>
+                  <td>
+                    <span className="symbol">{asset.symbol}</span>
+                    <span className="where">
+                      {asset.places.map((place) => place.sourceTitle).join(", ")}
+                    </span>
+                    {asset.hasUnpriced && <span className="tag">часть без цены</span>}
+                  </td>
+                  <td className="amount">{placesAmount(asset.places, asset.symbol)}</td>
+                  <td className="value">{formatUsd(asset.valueUsd)}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </details>
+      ))}
+    </div>
+  );
+}
+
 /**
  * Активы без цены перечисляются не полностью: спотовая пыль перп-декса даёт
  * их полторы сотни, и полный список утопил бы предупреждение. Число названо
@@ -270,14 +378,19 @@ function unpricedLabel(symbols: string[]): string {
  * (у USDC на Hyperliquid их восемь, а в Сетях шесть), поэтому складывать
  * минимальные единицы напрямую нельзя, а привести к числу для показа — можно.
  */
-function totalAmount(row: AssetRow): string {
-  const total = row.places.reduce(
+function placesAmount(places: AssetPlace[], symbol: string): string {
+  const total = places.reduce(
     (sum, place) => sum + toDecimalNumber(place.amount, place.decimals),
     0,
   );
-  return `${total.toLocaleString("ru-RU", { maximumFractionDigits: 6 })} ${row.symbol}`;
+  return `${total.toLocaleString("ru-RU", { maximumFractionDigits: 6 })} ${symbol}`;
 }
 
+/**
+ * Разрез 4: один Актив из нескольких Источников — одной строкой. Складывается
+ * стоимость: она в Базовой валюте и общая. Количества показываются по местам,
+ * каждое со своим числом знаков (подробности — в slices.ts).
+ */
 function Assets({ slice }: { slice: Slice<AssetRow> }) {
   // Один и тот же symbol может стоять у разных Активов: USDT на Ethereum —
   // эмиссия Tether, а на BSC — расписка Binance-Peg со своей котировкой.
@@ -295,7 +408,7 @@ function Assets({ slice }: { slice: Slice<AssetRow> }) {
   return (
     <div>
       {slice.rows.map((row) => (
-        <details className="asset" key={row.identity}>
+        <details className="fold" key={row.identity}>
           <summary>
             <span>
               <span className="symbol">{row.symbol}</span>
@@ -305,32 +418,40 @@ function Assets({ slice }: { slice: Slice<AssetRow> }) {
               {row.stable && <span className="tag">стабильный</span>}
               {row.hasUnpriced && <span className="tag">часть без цены</span>}
             </span>
-            <span className="amount">{totalAmount(row)}</span>
+            <span className="amount">{placesAmount(row.places, row.symbol)}</span>
             <span className="value">{formatUsd(row.valueUsd)}</span>
             <span className="share">{formatShare(row.share)}</span>
           </summary>
 
-          <table className="places">
-            <tbody>
-              {row.places.map((place) => (
-                <tr key={`${place.sourceId}:${place.assetKey}`}>
-                  <td>
-                    {place.sourceTitle} <span className="kind-tag">{kindTitle(place.sourceKind)}</span>
-                  </td>
-                  <td className="amount">
-                    {formatAmount(place.amount, place.decimals)} {row.symbol}
-                  </td>
-                  <td className="value">
-                    {place.valueUsd === undefined ? "без цены" : formatUsd(place.valueUsd)}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
+          <Places places={row.places} />
         </details>
       ))}
     </div>
   );
+}
+
+/**
+ * Чем подписан Адрес: сокращённой записью — начало и конец, — потому что две
+ * строки шестнадцатеричных цифр целиком неразличимы на глаз. Полный Адрес
+ * остаётся доступен в title. Рядом стоит ярлык Кошелька, если владелец его
+ * дал: он подписывает Адрес, а не заменяет его. У биржи Адреса нет вовсе,
+ * и подписи тоже.
+ */
+function AddressLabel({ address, wallet }: { address?: string; wallet?: string }) {
+  if (address === undefined) {
+    return wallet === undefined ? null : <span className="where">{wallet}</span>;
+  }
+  return (
+    <span className="where" title={address}>
+      {shortAddress(address)}
+      {wallet !== undefined && <span className="wallet"> · {wallet}</span>}
+    </span>
+  );
+}
+
+/** Сокращение Адреса до начала и конца. Полная запись остаётся в title. */
+function shortAddress(address: string): string {
+  return address.length > 14 ? `${address.slice(0, 6)}…${address.slice(-4)}` : address;
 }
 
 function percent(share: number): string {

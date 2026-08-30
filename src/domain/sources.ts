@@ -1,7 +1,7 @@
 import { decodeFunctionResult, encodeFunctionData, parseAbi } from "viem";
 import { decodeBase58Check } from "./base58";
 import { toMinorUnits, toMinorUnitsFromText } from "./decimal";
-import type { Sleep } from "./retry";
+import { withRetry, type Sleep } from "./retry";
 import { associatedTokenAddress, decodeSolanaAddress } from "./solanaAddress";
 import { tonRawAddress } from "./tonAddress";
 import type {
@@ -13,7 +13,9 @@ import type {
   Reading,
   SolanaTokenAsset,
   Source,
+  SourceKind,
   TokenAsset,
+  WatchedAddress,
 } from "./types";
 import { isTransportError } from "./types";
 
@@ -26,6 +28,9 @@ const multicall3Abi = parseAbi([
   "struct Call3 { address target; bool allowFailure; bytes callData; }",
   "struct Result { bool success; bytes returnData; }",
   "function aggregate3(Call3[] calls) payable returns (Result[] returnData)",
+  // Нативный остаток спрашивается у самого Multicall3, а не отдельным
+  // eth_getBalance: так все Адреса Сети читаются одним запросом.
+  "function getEthBalance(address addr) view returns (uint256 balance)",
 ]);
 
 async function rpc(
@@ -50,30 +55,59 @@ async function rpc(
 }
 
 /**
- * Балансы всех токенов Сети читаются одним мультиколлом: чтение попадает
- * в один блок, поэтому перевод между Сетями не может задвоиться в сумме.
- * Нативная монета читается отдельным eth_getBalance.
+ * Один остаток, который нужно прочитать: Актив на конкретном Адресе.
+ * Контракта нет у нативной монеты — её остаток спрашивается у самого
+ * Multicall3 методом getEthBalance.
  */
-async function readTokenAmounts(
+type EvmCall = { asset: Asset; entry: WatchedAddress; contract?: string };
+
+/**
+ * Что читать в Сети: по нативной монете и по каждому токену на КАЖДОМ Адресе.
+ * Порядок — по Адресам, внутри Адреса нативная монета первой: так Холдинги
+ * одного Кошелька в Снимке идут подряд.
+ */
+function evmCalls(network: NetworkConfig, addresses: WatchedAddress[]): EvmCall[] {
+  return addresses.flatMap((entry) => [
+    { asset: network.nativeAsset, entry },
+    ...network.tokens.map((token) => ({ asset: token, entry, contract: token.contract })),
+  ]);
+}
+
+/**
+ * Все остатки Сети — одним мультиколлом: и нативные, и токенные, и по всем
+ * Адресам сразу. Число запросов от числа Адресов не зависит, а чтение попадает
+ * в один блок, поэтому перевод между Сетями — и между собственными Адресами
+ * владельца внутри одной Сети — не может ни задвоиться в сумме, ни выпасть
+ * из неё.
+ *
+ * Нативный остаток идёт через getEthBalance самого Multicall3, а не отдельным
+ * eth_getBalance на каждый Адрес: иначе три Адреса в шести Сетях давали бы
+ * восемнадцать лишних запросов, разнесённых по разным блокам.
+ */
+async function readEvmAmounts(
   network: NetworkConfig,
-  tokens: TokenAsset[],
-  address: string,
+  calls: EvmCall[],
   context: ReadContext,
 ): Promise<bigint[]> {
-  const callData = encodeFunctionData({
-    abi: erc20Abi,
-    functionName: "balanceOf",
-    args: [address as `0x${string}`],
-  });
-
   const data = encodeFunctionData({
     abi: multicall3Abi,
     functionName: "aggregate3",
     args: [
-      tokens.map((token) => ({
-        target: token.contract as `0x${string}`,
+      calls.map((call) => ({
+        target: (call.contract ?? MULTICALL3) as `0x${string}`,
         allowFailure: true,
-        callData,
+        callData:
+          call.contract === undefined
+            ? encodeFunctionData({
+                abi: multicall3Abi,
+                functionName: "getEthBalance",
+                args: [call.entry.address as `0x${string}`],
+              })
+            : encodeFunctionData({
+                abi: erc20Abi,
+                functionName: "balanceOf",
+                args: [call.entry.address as `0x${string}`],
+              }),
       })),
     ],
   });
@@ -86,40 +120,68 @@ async function readTokenAmounts(
     data: raw as `0x${string}`,
   });
 
+  // Короткий ответ означает, что часть остатков не прочитана. Разойдись длины —
+  // остатки поехали бы не по тем Адресам, и сумма стала бы вымыслом.
+  if (results.length !== calls.length) {
+    throw new Error(
+      `Узел ${network.id} отдал ${results.length} остатков вместо ${calls.length}`,
+    );
+  }
+
   return results.map((result, index) => {
+    const call = calls[index]!;
     if (!result.success) {
       // Источник ответил, но Актив не прочитан. Молча считать это нулём нельзя:
       // сумма занизилась бы, а Снимок остался бы формально полным.
-      throw new Error(`Не удалось прочитать ${tokens[index]!.symbol} в Сети ${network.id}`);
+      throw new Error(
+        `Не удалось прочитать ${call.asset.symbol} на Адресе ${call.entry.address} в Сети ${network.id}`,
+      );
     }
-    return decodeFunctionResult({
-      abi: erc20Abi,
-      functionName: "balanceOf",
-      data: result.returnData,
-    });
+    return call.contract === undefined
+      ? decodeFunctionResult({
+          abi: multicall3Abi,
+          functionName: "getEthBalance",
+          data: result.returnData,
+        })
+      : decodeFunctionResult({
+          abi: erc20Abi,
+          functionName: "balanceOf",
+          data: result.returnData,
+        });
   });
 }
 
-function evmSource(network: NetworkConfig, address: string): Source {
+/**
+ * Источник остаётся один на Сеть и читает все её Адреса сразу. Источник
+ * на пару Сеть×Адрес плодил бы их в разы — шесть EVM-Сетей на три Адреса дали
+ * бы восемнадцать Источников, — разрез по Источнику стал бы нечитаемым,
+ * а недоступность одного узла давала бы три строки в Полноте вместо одной.
+ */
+function evmSource(network: NetworkConfig, addresses: WatchedAddress[]): Source {
   return {
     id: network.id,
     title: network.title,
     kind: "onchain",
     read: async (context): Promise<Reading[]> => {
-      const readings: Reading[] = [];
-
-      const nativeAmount = BigInt(await rpc(network, "eth_getBalance", [address, "latest"], context));
-      readings.push({ asset: network.nativeAsset, amount: nativeAmount, address });
-
-      if (network.tokens.length > 0) {
-        const amounts = await readTokenAmounts(network, network.tokens, address, context);
-        network.tokens.forEach((token, index) => {
-          readings.push({ asset: token, amount: amounts[index]!, address });
-        });
+      const calls = evmCalls(network, addresses);
+      if (calls.length === 0) {
+        return [];
       }
 
-      // Актив с нулевым остатком в Снимок не попадает.
-      return readings.filter((reading) => reading.amount > 0n);
+      const amounts = await readEvmAmounts(network, calls, context);
+
+      return (
+        calls
+          .map((call, index) => ({
+            asset: call.asset,
+            amount: amounts[index]!,
+            address: call.entry.address,
+            wallet: call.entry.wallet,
+          }))
+          // Актив с нулевым остатком в Снимок не попадает. Пустой Адрес рядом
+          // с непустым — успех с нулём Холдингов, а не недоступный Источник.
+          .filter((reading) => reading.amount > 0n)
+      );
     },
   };
 }
@@ -159,8 +221,8 @@ function satoshi(stats: TxoStats | undefined, field: "funded_txo_sum" | "spent_t
  * с балансом узел не отдаёт. Неподтверждённые поступления (mempool) входят
  * в остаток: деньги уже пришли, и владелец их видит.
  *
- * Отслеживается ровно один Адрес — деривация из xpub и обход производных
- * адресов в объём не входят.
+ * Отслеживаются те Адреса, которые владелец перечислил сам, — деривация
+ * из xpub и обход производных адресов в объём не входят.
  *
  * Опечатка в Адресе даёт HTTP 400 и приходит сюда исключением, отчего
  * Источник попадает в число не ответивших. Выбор осознанный: прочитать Адрес
@@ -168,31 +230,46 @@ function satoshi(stats: TxoStats | undefined, field: "funded_txo_sum" | "spent_t
  * за пустой, молча занизив сумму. Полнота говорит ровно то, что есть: этого
  * Источника в сумме нет, а причина видна в reason.
  */
-function bitcoinSource(address: string): Source {
+async function bitcoinAmount(address: string, context: ReadContext): Promise<bigint> {
+  const stats = (await context.transport(
+    `https://blockstream.info/api/address/${encodeURIComponent(address)}`,
+    { signal: context.signal },
+  )) as { chain_stats?: TxoStats; mempool_stats?: TxoStats };
+
+  const amount =
+    satoshi(stats.chain_stats, "funded_txo_sum") -
+    satoshi(stats.chain_stats, "spent_txo_sum") +
+    satoshi(stats.mempool_stats, "funded_txo_sum") -
+    satoshi(stats.mempool_stats, "spent_txo_sum");
+
+  // Разница неотрицательна по построению; отрицательная означала бы, что
+  // ответ не о том, о чём мы спросили. Холдинг с минусом не показываем.
+  if (amount < 0n) {
+    throw new Error(`Blockstream отдал отрицательный остаток по Адресу ${address}`);
+  }
+  return amount;
+}
+
+/**
+ * Источник один на Сеть и читает все её Адреса: батча у blockstream нет,
+ * поэтому запрос идёт на каждый Адрес по очереди, но недоступность узла
+ * остаётся одной записью в Полноте, а не превращается в запись на Адрес.
+ */
+function bitcoinSource(addresses: WatchedAddress[]): Source {
   return {
     id: "bitcoin",
     title: "Bitcoin",
     kind: "onchain",
     read: async (context): Promise<Reading[]> => {
-      const stats = (await context.transport(
-        `https://blockstream.info/api/address/${encodeURIComponent(address)}`,
-        { signal: context.signal },
-      )) as { chain_stats?: TxoStats; mempool_stats?: TxoStats };
-
-      const amount =
-        satoshi(stats.chain_stats, "funded_txo_sum") -
-        satoshi(stats.chain_stats, "spent_txo_sum") +
-        satoshi(stats.mempool_stats, "funded_txo_sum") -
-        satoshi(stats.mempool_stats, "spent_txo_sum");
-
-      // Разница неотрицательна по построению; отрицательная означала бы, что
-      // ответ не о том, о чём мы спросили. Холдинг с минусом не показываем.
-      if (amount < 0n) {
-        throw new Error(`Blockstream отдал отрицательный остаток по Адресу ${address}`);
+      const readings: Reading[] = [];
+      for (const entry of addresses) {
+        const amount = await bitcoinAmount(entry.address, context);
+        // Пустой Адрес — успех с нулём Холдингов, а не недоступный Источник.
+        if (amount > 0n) {
+          readings.push({ asset: bitcoin, amount, address: entry.address, wallet: entry.wallet });
+        }
       }
-
-      // Пустой Адрес — успех с нулём Холдингов, а не недоступный Источник.
-      return amount > 0n ? [{ asset: bitcoin, amount, address }] : [];
+      return readings;
     },
   };
 }
@@ -237,10 +314,13 @@ type Paced = <T>(request: () => Promise<T>, sleep: Sleep) => Promise<T>;
  * она била бы в TronGrid прямо посреди суспензии — все попытки сгорали бы
  * за секунду, а Источник объявлялся бы недоступным на ровном месте.
  */
+/** Сколько раз повторить один запрос к TronGrid, прежде чем считать его провальным. */
+const TRON_ATTEMPTS = 3;
+
 function tronPacer(): Paced {
   let nextAllowedAtMs = 0;
 
-  return async <T>(request: () => Promise<T>, sleep: Sleep): Promise<T> => {
+  const once = async <T>(request: () => Promise<T>, sleep: Sleep): Promise<T> => {
     const waitMs = nextAllowedAtMs - Date.now();
     if (waitMs > 0) {
       await sleep(waitMs);
@@ -258,6 +338,16 @@ function tronPacer(): Paced {
       throw cause;
     }
   };
+
+  // Повтор вокруг ОДНОГО запроса, а не вокруг всего чтения: перечитывать
+  // десяток Адресов с секундной выдержкой заново значило бы удвоить время
+  // и потерять Источник по общему сроку.
+  return <T>(request: () => Promise<T>, sleep: Sleep): Promise<T> =>
+    withRetry(() => once(request, sleep), {
+      attempts: TRON_ATTEMPTS,
+      baseDelayMs: TRON_MIN_INTERVAL_MS,
+      sleep,
+    });
 }
 
 /**
@@ -464,48 +554,61 @@ async function tronTokenAmount(
  * что когда-либо коснулось Адреса, — у проверенных Адресов там сотни и тысячи
  * записей, включая нарисованные для фишинга балансы со скопированными symbol.
  * Оценивать их по symbol значит подставлять чужую цену чужой монете.
+ *
+ * Источник один на Сеть и читает все её Адреса: у TronGrid нет ни батча,
+ * ни мультиколла, поэтому Адреса обходятся по очереди общим ритмом запросов,
+ * зато недоступность узла остаётся одной записью в Полноте.
  */
-function tronSource(address: string, tokens: TokenAsset[]): Source {
+function tronSource(addresses: WatchedAddress[], tokens: TokenAsset[]): Source {
+  // Ритм общий на все Адреса: лимит TronGrid считается по ключу, а не по Адресу.
   const paced = tronPacer();
 
   return {
     id: "tron",
     title: "Tron",
     kind: "onchain",
+    // Чтение с выдержкой в секунду между запросами при нескольких Адресах
+    // длится десятки секунд. Внешний ретрай перечитывал бы его целиком
+    // и выбивал Источник из общего срока сборки вместе со всеми Холдингами,
+    // поэтому повтор делается внутри, вокруг одного запроса.
+    retriesInternally: true,
     read: async (context): Promise<Reading[]> => {
-      // Опечатка в Адресе и форма 0x отсекаются до запроса: TronGrid отвечает
-      // на 0x-форму успехом с пустым состоянием, и Снимок объявил бы себя
-      // полным с нулём вместо всех средств владельца.
-      const ownerHex = tronAddressHex(address);
-
-      const response = (await paced(
-        () => context.transport(`${TRONGRID}/v1/accounts/${ownerHex}`, { signal: context.signal }),
-        context.sleep,
-      )) as { data?: unknown };
-
-      if (!Array.isArray(response.data)) {
-        throw new Error("TronGrid не отдал состояние Адреса: в ответе нет data");
-      }
-
       const readings: Reading[] = [];
 
-      /**
-       * Пустое состояние — это Адрес без активации, и TRX на нём ровно ноль:
-       * приход TRX и есть активация. Но TRC20 такой Адрес держать может,
-       * поэтому ответ на этом не заканчивается — иначе честный «успех с нулём»
-       * занизил бы сумму на весь остаток TRC20.
-       */
-      const account = response.data[0] as TronAccount | undefined;
-      const trxAmount = account === undefined ? 0n : tronTrxAmount(account);
-      // Актив с нулевым остатком в Снимок не попадает.
-      if (trxAmount > 0n) {
-        readings.push({ asset: trx, amount: trxAmount, address });
-      }
+      for (const entry of addresses) {
+        // Опечатка в Адресе и форма 0x отсекаются до запроса: TronGrid отвечает
+        // на 0x-форму успехом с пустым состоянием, и Снимок объявил бы себя
+        // полным с нулём вместо всех средств владельца.
+        const ownerHex = tronAddressHex(entry.address);
 
-      for (const token of tokens) {
-        const amount = await tronTokenAmount(ownerHex, token, context, paced);
-        if (amount > 0n) {
-          readings.push({ asset: token, amount, address });
+        const response = (await paced(
+          () =>
+            context.transport(`${TRONGRID}/v1/accounts/${ownerHex}`, { signal: context.signal }),
+          context.sleep,
+        )) as { data?: unknown };
+
+        if (!Array.isArray(response.data)) {
+          throw new Error("TronGrid не отдал состояние Адреса: в ответе нет data");
+        }
+
+        /**
+         * Пустое состояние — это Адрес без активации, и TRX на нём ровно ноль:
+         * приход TRX и есть активация. Но TRC20 такой Адрес держать может,
+         * поэтому ответ на этом не заканчивается — иначе честный «успех с нулём»
+         * занизил бы сумму на весь остаток TRC20.
+         */
+        const account = response.data[0] as TronAccount | undefined;
+        const trxAmount = account === undefined ? 0n : tronTrxAmount(account);
+        // Актив с нулевым остатком в Снимок не попадает.
+        if (trxAmount > 0n) {
+          readings.push({ asset: trx, amount: trxAmount, address: entry.address, wallet: entry.wallet });
+        }
+
+        for (const token of tokens) {
+          const amount = await tronTokenAmount(ownerHex, token, context, paced);
+          if (amount > 0n) {
+            readings.push({ asset: token, amount, address: entry.address, wallet: entry.wallet });
+          }
         }
       }
 
@@ -733,8 +836,12 @@ function solanaTokenAmount(
  * (около 0.002 SOL на каждый), а не Холдинг владельца в SOL. Сложить их
  * с нативным остатком значило бы добавить фантомный SOL пропорционально числу
  * Активов в списке.
+ *
+ * Источник один на Сеть и читает все её Адреса: нативные остатки всех Адресов
+ * едут одним батчем вместе с первой десяткой токен-аккаунтов, поэтому число
+ * запросов растёт не с числом Адресов, а с числом токен-аккаунтов.
  */
-function solanaSource(address: string, tokens: SolanaTokenAsset[]): Source {
+function solanaSource(addresses: WatchedAddress[], tokens: SolanaTokenAsset[]): Source {
   return {
     id: "solana",
     title: "Solana",
@@ -742,49 +849,69 @@ function solanaSource(address: string, tokens: SolanaTokenAsset[]): Source {
     read: async (context): Promise<Reading[]> => {
       // Опечатка отсекается до запроса: на неразбираемый Адрес узел отвечает
       // статусом 200 с ошибкой в теле, а не отказом транспорта.
-      decodeSolanaAddress(address, "Адрес в Solana");
+      for (const entry of addresses) {
+        decodeSolanaAddress(entry.address, "Адрес в Solana");
+      }
 
-      const atas = tokens.map((token) =>
-        associatedTokenAddress(address, token.contract, token.standard),
+      // Токен-аккаунты всех Адресов идут одним плоским списком: узел ограничивает
+      // размер куска, а не число Адресов, и делить запросы по Адресам значило бы
+      // платить лишним обращением за каждый.
+      const wanted = addresses.flatMap((entry) =>
+        tokens.map((token) => ({
+          entry,
+          token,
+          ata: associatedTokenAddress(entry.address, token.contract, token.standard),
+        })),
       );
 
-      // Нативный остаток едет в одном батче с первой десяткой токен-аккаунтов:
-      // оба ответа приходят одним слотом.
-      const head = atas.slice(0, SOLANA_MAX_ACCOUNTS);
+      // Нативные остатки едут в одном батче с первой десяткой токен-аккаунтов:
+      // все ответы приходят одним слотом.
+      const head = wanted.slice(0, SOLANA_MAX_ACCOUNTS);
       const first = await solanaRpc(
         [
-          { method: "getBalance", params: [address] },
-          ...(head.length > 0 ? [solanaAccountsCall(head)] : []),
+          ...addresses.map((entry) => ({ method: "getBalance", params: [entry.address] })),
+          ...(head.length > 0 ? [solanaAccountsCall(head.map((item) => item.ata))] : []),
         ],
         context,
       );
 
-      const entries: unknown[] = head.length > 0 ? solanaAccounts(first[1], head.length) : [];
+      const entries: unknown[] =
+        head.length > 0 ? solanaAccounts(first[addresses.length], head.length) : [];
 
       // Остальные десятки — отдельными запросами: узел разрешает ровно один
       // getMultipleAccounts на батч и не больше десяти адресов в нём. Отказ
       // любого куска роняет Источник целиком и сюда не перехватывается:
       // проглоченный, он молча вычел бы из суммы все Активы своего куска,
       // а Снимок остался бы формально полным.
-      for (let from = SOLANA_MAX_ACCOUNTS; from < atas.length; from += SOLANA_MAX_ACCOUNTS) {
-        const chunk = atas.slice(from, from + SOLANA_MAX_ACCOUNTS);
-        const [accounts] = await solanaRpc([solanaAccountsCall(chunk)], context);
+      for (let from = SOLANA_MAX_ACCOUNTS; from < wanted.length; from += SOLANA_MAX_ACCOUNTS) {
+        const chunk = wanted.slice(from, from + SOLANA_MAX_ACCOUNTS);
+        const [accounts] = await solanaRpc(
+          [solanaAccountsCall(chunk.map((item) => item.ata))],
+          context,
+        );
         entries.push(...solanaAccounts(accounts, chunk.length));
       }
 
       const readings: Reading[] = [];
 
-      const nativeAmount = solanaLamports(first[0]);
-      // Актив с нулевым остатком в Снимок не попадает. Пустой Адрес отвечает
-      // нулём при HTTP 200 — это успех, а не недоступный Источник.
-      if (nativeAmount > 0n) {
-        readings.push({ asset: sol, amount: nativeAmount, address });
-      }
+      addresses.forEach((entry, index) => {
+        const nativeAmount = solanaLamports(first[index]);
+        // Актив с нулевым остатком в Снимок не попадает. Пустой Адрес отвечает
+        // нулём при HTTP 200 — это успех, а не недоступный Источник.
+        if (nativeAmount > 0n) {
+          readings.push({ asset: sol, amount: nativeAmount, address: entry.address, wallet: entry.wallet });
+        }
+      });
 
-      tokens.forEach((token, index) => {
-        const amount = solanaTokenAmount(entries[index], address, token, atas[index]!);
+      wanted.forEach((item, index) => {
+        const amount = solanaTokenAmount(entries[index], item.entry.address, item.token, item.ata);
         if (amount > 0n) {
-          readings.push({ asset: token, amount, address });
+          readings.push({
+            asset: item.token,
+            amount,
+            address: item.entry.address,
+            wallet: item.entry.wallet,
+          });
         }
       });
 
@@ -996,31 +1123,44 @@ async function tonJettonAmount(
  * повторные попытки, а если и они не помогли, TON честно попадает в число
  * не ответивших Источников. Проверено живьём: 429 на втором Снимке подряд
  * со второй попытки разошёлся.
+ *
+ * Источник один на Сеть и читает все её Адреса по очереди: недоступность
+ * toncenter остаётся одной записью в Полноте, а не превращается в запись
+ * на Адрес.
  */
-function tonSource(address: string, tokens: TokenAsset[]): Source {
+function tonSource(addresses: WatchedAddress[], tokens: TokenAsset[]): Source {
   return {
     id: "ton",
     title: "TON",
     kind: "onchain",
     read: async (context): Promise<Reading[]> => {
-      // Опечатка отсекается до запроса: на неразбираемый Адрес toncenter
-      // отвечает 422, и без канонизации разные записи одного Адреса дали бы
-      // разные ключи агрегации.
-      const raw = tonRawAddress(address, "Адрес в TON");
-
       const readings: Reading[] = [];
 
-      const nativeAmount = await tonNativeAmount(raw, context);
-      // Актив с нулевым остатком в Снимок не попадает. Пустой Адрес — это
-      // успех с нулём Холдингов, а не недоступный Источник.
-      if (nativeAmount > 0n) {
-        readings.push({ asset: ton, amount: nativeAmount, address: raw });
-      }
+      for (const entry of addresses) {
+        // Опечатка отсекается до запроса: на неразбираемый Адрес toncenter
+        // отвечает 422. Сырая форма нужна для обращения к узлу, а в Холдинг
+        // едет запись владельца: в разрезе по Адресу он должен узнать ту же
+        // строку, что вписал в конфигурацию и видит в своём кошельке.
+        // Повторы одного Адреса разными записями отсеяны раньше, в listSources.
+        const raw = tonRawAddress(entry.address, "Адрес в TON");
 
-      for (const token of tokens) {
-        const amount = await tonJettonAmount(raw, token, context);
-        if (amount > 0n) {
-          readings.push({ asset: token, amount, address: raw });
+        const nativeAmount = await tonNativeAmount(raw, context);
+        // Актив с нулевым остатком в Снимок не попадает. Пустой Адрес — это
+        // успех с нулём Холдингов, а не недоступный Источник.
+        if (nativeAmount > 0n) {
+          readings.push({
+            asset: ton,
+            amount: nativeAmount,
+            address: entry.address,
+            wallet: entry.wallet,
+          });
+        }
+
+        for (const token of tokens) {
+          const amount = await tonJettonAmount(raw, token, context);
+          if (amount > 0n) {
+            readings.push({ asset: token, amount, address: entry.address, wallet: entry.wallet });
+          }
         }
       }
 
@@ -1132,102 +1272,128 @@ function hyperliquidInfo(request: Record<string, unknown>, context: ReadContext)
 }
 
 /**
- * Средства владельца на Hyperliquid по EVM-Адресу, без ключей: спотовые
+ * Число знаков спотовых Активов. Ответ общий на все Адреса и запрашивается
+ * не больше одного раза за чтение: описания Активов от Адреса не зависят.
+ */
+async function hyperliquidDecimals(context: ReadContext): Promise<Map<number, number>> {
+  const meta = (await hyperliquidInfo({ type: "spotMeta" }, context)) as { tokens?: unknown };
+  if (!Array.isArray(meta.tokens)) {
+    throw new Error("Hyperliquid не отдал описания Активов: в ответе нет tokens");
+  }
+
+  // Число знаков берётся из weiDecimals, а не из szDecimals: szDecimals —
+  // это шаг размера в стакане, у HYPE он равен 2 против weiDecimals 8,
+  // и количество разошлось бы на шесть порядков.
+  const decimalsByToken = new Map<number, number>();
+  for (const token of meta.tokens as HyperliquidToken[]) {
+    if (typeof token.index === "number" && typeof token.weiDecimals === "number") {
+      decimalsByToken.set(token.index, token.weiDecimals);
+    }
+  }
+  return decimalsByToken;
+}
+
+/**
+ * Средства владельца на Hyperliquid по EVM-Адресам, без ключей: спотовые
  * остатки плюс equity перп-счёта. Обеспечение под позициями считается
  * Холдингом симметрично Lighter (ADR-0004); сами открытые позиции, плечо
  * и фандинг Холдингами не являются и не читаются.
  *
+ * Адреса берутся те, которые владелец указал для перп-дексов, а если
+ * не указал — все EVM-Адреса: счёт здесь обычно привязан к одному Адресу,
+ * поэтому явное указание экономит запросы, а перебор остаётся безопасным
+ * умолчанием. Адрес без счёта отвечает нулём Холдингов, а не отказом.
+ *
  * Ключ Актива несёт в себе Источник: у одного и того же USDC на Hyperliquid
  * восемь знаков, а в Сетях шесть, и складывать такие bigint напрямую нельзя.
  */
-function hyperliquidSource(address: string, stableSymbols: string[]): Source {
+function hyperliquidSource(addresses: WatchedAddress[], stableSymbols: string[]): Source {
   return {
     id: "hyperliquid",
     title: "Hyperliquid",
     kind: "perp-dex",
     read: async (context): Promise<Reading[]> => {
       const readings: Reading[] = [];
+      // Описания Активов общие на все Адреса: запрашиваются лениво и однажды.
+      let decimalsByToken: Map<number, number> | undefined;
 
-      // Equity перп-счёта: сколько владелец заберёт, закрывшись сейчас.
-      // Читается симметрично марже Lighter, иначе те же деньги, переведённые
-      // со спота на перп-счёт, молча исчезли бы из суммы (ADR-0004).
-      const perp = (await hyperliquidInfo(
-        { type: "clearinghouseState", user: address },
-        context,
-      )) as { marginSummary?: { accountValue?: unknown } };
+      for (const entry of addresses) {
+        const address = entry.address;
 
-      const accountValue = perp.marginSummary?.accountValue;
-      if (typeof accountValue !== "string") {
-        throw new Error("Hyperliquid не отдал equity перп-счёта: в ответе нет marginSummary");
-      }
-      const perpAmount = toMinorUnitsFromText(accountValue, usdHolding.decimals);
-      if (perpAmount > 0n) {
-        readings.push({ asset: usdHolding, amount: perpAmount, address });
-      }
+        // Equity перп-счёта: сколько владелец заберёт, закрывшись сейчас.
+        // Читается симметрично марже Lighter, иначе те же деньги, переведённые
+        // со спота на перп-счёт, молча исчезли бы из суммы (ADR-0004).
+        const perp = (await hyperliquidInfo(
+          { type: "clearinghouseState", user: address },
+          context,
+        )) as { marginSummary?: { accountValue?: unknown } };
 
-      const state = (await hyperliquidInfo(
-        { type: "spotClearinghouseState", user: address },
-        context,
-      )) as { balances?: unknown };
-
-      // Ответ без balances — не пустой спот, а неопознанный ответ. Счесть его
-      // нулём значило бы молча занизить сумму при формально полном Снимке.
-      if (!Array.isArray(state.balances)) {
-        throw new Error("Hyperliquid не отдал спотовые остатки: в ответе нет balances");
-      }
-
-      // Спота нет — успех, а не недоступный Источник: equity перп-счёта
-      // уже прочитано, описания спотовых Активов не нужны, запрос не делается.
-      if (state.balances.length === 0) {
-        return readings;
-      }
-
-      const meta = (await hyperliquidInfo({ type: "spotMeta" }, context)) as { tokens?: unknown };
-      if (!Array.isArray(meta.tokens)) {
-        throw new Error("Hyperliquid не отдал описания Активов: в ответе нет tokens");
-      }
-
-      // Число знаков берётся из weiDecimals, а не из szDecimals: szDecimals —
-      // это шаг размера в стакане, у HYPE он равен 2 против weiDecimals 8,
-      // и количество разошлось бы на шесть порядков.
-      const decimalsByToken = new Map<number, number>();
-      for (const token of meta.tokens as HyperliquidToken[]) {
-        if (typeof token.index === "number" && typeof token.weiDecimals === "number") {
-          decimalsByToken.set(token.index, token.weiDecimals);
+        const accountValue = perp.marginSummary?.accountValue;
+        if (typeof accountValue !== "string") {
+          throw new Error("Hyperliquid не отдал equity перп-счёта: в ответе нет marginSummary");
         }
-      }
-
-      for (const balance of state.balances as HyperliquidBalance[]) {
-        const { coin, token, total } = balance;
-        if (typeof coin !== "string" || typeof token !== "number" || typeof total !== "string") {
-          throw new Error("Hyperliquid отдал спотовый остаток без coin, token или total");
+        const perpAmount = toMinorUnitsFromText(accountValue, usdHolding.decimals);
+        if (perpAmount > 0n) {
+          readings.push({
+            asset: usdHolding,
+            amount: perpAmount,
+            address,
+            wallet: entry.wallet,
+          });
         }
 
-        // Нулевой остаток в Снимок всё равно не попадёт — описание не нужно.
-        if (isZeroText(total)) {
+        const state = (await hyperliquidInfo(
+          { type: "spotClearinghouseState", user: address },
+          context,
+        )) as { balances?: unknown };
+
+        // Ответ без balances — не пустой спот, а неопознанный ответ. Счесть его
+        // нулём значило бы молча занизить сумму при формально полном Снимке.
+        if (!Array.isArray(state.balances)) {
+          throw new Error("Hyperliquid не отдал спотовые остатки: в ответе нет balances");
+        }
+
+        // Спота нет — успех, а не недоступный Источник: equity перп-счёта
+        // уже прочитано, описания спотовых Активов не нужны, запрос не делается.
+        if (state.balances.length === 0) {
           continue;
         }
 
-        const decimals = decimalsByToken.get(token);
-        // Без числа знаков количество не привести. Подставить привычные
-        // восемнадцать или пропустить Актив — оба варианта тихо искажают сумму.
-        if (decimals === undefined) {
-          throw new Error(`Hyperliquid не отдал weiDecimals Актива ${coin}`);
-        }
+        decimalsByToken ??= await hyperliquidDecimals(context);
 
-        const coinId = HYPERLIQUID_COIN_IDS[coin];
-        readings.push({
-          asset: {
-            key: `hyperliquid:${coin}`,
-            symbol: coin,
-            decimals,
-            stable: isDeclaredStable(stableSymbols, coin),
-            price: coinId === undefined ? { kind: "unknown" } : { kind: "coin", id: coinId },
-          },
-          // total приходит в человеческих единицах, а не в минимальных.
-          amount: toMinorUnitsFromText(total, decimals),
-          address,
-        });
+        for (const balance of state.balances as HyperliquidBalance[]) {
+          const { coin, token, total } = balance;
+          if (typeof coin !== "string" || typeof token !== "number" || typeof total !== "string") {
+            throw new Error("Hyperliquid отдал спотовый остаток без coin, token или total");
+          }
+
+          // Нулевой остаток в Снимок всё равно не попадёт — описание не нужно.
+          if (isZeroText(total)) {
+            continue;
+          }
+
+          const decimals = decimalsByToken.get(token);
+          // Без числа знаков количество не привести. Подставить привычные
+          // восемнадцать или пропустить Актив — оба варианта тихо искажают сумму.
+          if (decimals === undefined) {
+            throw new Error(`Hyperliquid не отдал weiDecimals Актива ${coin}`);
+          }
+
+          const coinId = HYPERLIQUID_COIN_IDS[coin];
+          readings.push({
+            asset: {
+              key: `hyperliquid:${coin}`,
+              symbol: coin,
+              decimals,
+              stable: isDeclaredStable(stableSymbols, coin),
+              price: coinId === undefined ? { kind: "unknown" } : { kind: "coin", id: coinId },
+            },
+            // total приходит в человеческих единицах, а не в минимальных.
+            amount: toMinorUnitsFromText(total, decimals),
+            address,
+            wallet: entry.wallet,
+          });
+        }
       }
 
       // Актив с нулевым остатком в Снимок не попадает.
@@ -1341,7 +1507,7 @@ function lighterField(value: unknown, decimals: number, symbol: string): bigint 
 }
 
 /**
- * Спот Lighter по EVM-Адресу владельца, без ключей.
+ * Спот Lighter по EVM-Адресам владельца, без ключей.
  *
  * Количество складывается по assets, а не по collateral, total_asset_value
  * и available_balance: те три поля показывают только маржинальную часть,
@@ -1350,135 +1516,251 @@ function lighterField(value: unknown, decimals: number, symbol: string): bigint 
  * Количество Актива — свободный остаток плюс заблокированный плюс маржинальный:
  * маржа лежит на Источнике и принадлежит владельцу. Сами позиции — плечо,
  * нереализованный PnL и фандинг — не читаются и в Снимок не входят.
+ *
+ * Адреса берутся те, которые владелец указал для перп-дексов, а если
+ * не указал — все EVM-Адреса. Остатки складываются в пределах ОДНОГО Адреса:
+ * общая копилка на все Адреса потеряла бы, где лежат деньги.
  */
-function lighterSource(address: string, stableSymbols: string[]): Source {
+function lighterSource(addresses: WatchedAddress[], stableSymbols: string[]): Source {
   return {
     id: "lighter",
     title: "Lighter",
     kind: "perp-dex",
     read: async (context): Promise<Reading[]> => {
-      const accounts = await lighterAccounts(address, context);
-      // Адреса нет на Lighter — успех с нулём Холдингов. Описания Активов
-      // при этом не нужны, и второй запрос не выполняется.
-      if (accounts === undefined) {
-        return [];
-      }
-
-      const details = await lighterDetails(context);
-
-      // Один L1-Адрес отвечает нескольким аккаунтам: мастер плюс субаккаунты,
-      // у каждого свои остатки. Взять accounts[0] значило бы занизить сумму
-      // на все субаккаунты сразу.
-      const amounts = new Map<number, bigint>();
-      for (const account of accounts) {
-        if (!Array.isArray(account.assets)) {
-          throw new Error("Lighter отдал аккаунт без списка Активов");
-        }
-        for (const asset of account.assets as LighterAsset[]) {
-          const id = asset.asset_id;
-          if (typeof id !== "number") {
-            throw new Error("Lighter отдал остаток без asset_id");
-          }
-          // Нулевая запись в Снимок всё равно не попадёт — описание не нужно.
-          if (
-            isZeroText(asset.balance) &&
-            isZeroText(asset.locked_balance) &&
-            isZeroText(asset.margin_balance)
-          ) {
-            continue;
-          }
-
-          const detail = details.get(id);
-          // Без числа знаков количество не привести, а пропуск Актива занизил бы
-          // сумму молча — при формально полном Снимке.
-          if (detail === undefined) {
-            throw new Error(`Lighter не отдал описание Актива с asset_id ${id}`);
-          }
-          const amount =
-            lighterField(asset.balance, detail.decimals, detail.symbol) +
-            lighterField(asset.locked_balance, detail.decimals, detail.symbol) +
-            lighterField(asset.margin_balance, detail.decimals, detail.symbol);
-          amounts.set(id, (amounts.get(id) ?? 0n) + amount);
-        }
-      }
-
       const readings: Reading[] = [];
-      for (const [id, amount] of amounts) {
-        // Актив с нулевым остатком в Снимок не попадает.
-        if (amount <= 0n) {
+      // Описания Активов общие на все Адреса: запрашиваются лениво и однажды.
+      let details: Map<number, LighterDetail> | undefined;
+
+      for (const entry of addresses) {
+        const accounts = await lighterAccounts(entry.address, context);
+        // Адреса нет на Lighter — успех с нулём Холдингов. Описания Активов
+        // при этом не нужны, и второй запрос не выполняется.
+        if (accounts === undefined) {
           continue;
         }
-        const detail = details.get(id)!;
-        readings.push({
-          asset: {
-            // Ключ несёт Источник: число знаков одного и того же Актива
-            // на Lighter и в Сетях разное, складывать bigint напрямую нельзя.
-            key: `lighter:${detail.symbol}`,
-            symbol: detail.symbol,
-            decimals: detail.decimals,
-            stable: isDeclaredStable(stableSymbols, detail.symbol),
-            price: detail.price,
-          },
-          amount,
-          address,
-        });
+
+        const known = (details ??= await lighterDetails(context));
+
+        // Один L1-Адрес отвечает нескольким аккаунтам: мастер плюс субаккаунты,
+        // у каждого свои остатки. Взять accounts[0] значило бы занизить сумму
+        // на все субаккаунты сразу.
+        const amounts = new Map<number, bigint>();
+        for (const account of accounts) {
+          if (!Array.isArray(account.assets)) {
+            throw new Error("Lighter отдал аккаунт без списка Активов");
+          }
+          for (const asset of account.assets as LighterAsset[]) {
+            const id = asset.asset_id;
+            if (typeof id !== "number") {
+              throw new Error("Lighter отдал остаток без asset_id");
+            }
+            // Нулевая запись в Снимок всё равно не попадёт — описание не нужно.
+            if (
+              isZeroText(asset.balance) &&
+              isZeroText(asset.locked_balance) &&
+              isZeroText(asset.margin_balance)
+            ) {
+              continue;
+            }
+
+            const detail = known.get(id);
+            // Без числа знаков количество не привести, а пропуск Актива занизил бы
+            // сумму молча — при формально полном Снимке.
+            if (detail === undefined) {
+              throw new Error(`Lighter не отдал описание Актива с asset_id ${id}`);
+            }
+            const amount =
+              lighterField(asset.balance, detail.decimals, detail.symbol) +
+              lighterField(asset.locked_balance, detail.decimals, detail.symbol) +
+              lighterField(asset.margin_balance, detail.decimals, detail.symbol);
+            amounts.set(id, (amounts.get(id) ?? 0n) + amount);
+          }
+        }
+
+        for (const [id, amount] of amounts) {
+          // Актив с нулевым остатком в Снимок не попадает.
+          if (amount <= 0n) {
+            continue;
+          }
+          const detail = known.get(id)!;
+          readings.push({
+            asset: {
+              // Ключ несёт Источник: число знаков одного и того же Актива
+              // на Lighter и в Сетях разное, складывать bigint напрямую нельзя.
+              key: `lighter:${detail.symbol}`,
+              symbol: detail.symbol,
+              decimals: detail.decimals,
+              stable: isDeclaredStable(stableSymbols, detail.symbol),
+              price: detail.price,
+            },
+            amount,
+            address: entry.address,
+            wallet: entry.wallet,
+          });
+        }
       }
+
       return readings;
     },
   };
 }
 
 /**
+ * Адреса, по которым читаются перп-дексы: указанные владельцем явно, а если
+ * он их не указал — все EVM-Адреса.
+ *
+ * Явный список — это выбор среди объявленных EVM-Адресов, поэтому ярлык
+ * Кошелька здесь не переобъявляется, а берётся у одноимённого Адреса: иначе
+ * один и тот же Кошелёк назывался бы в конфигурации дважды и мог бы разъехаться.
+ * Регистр записи EVM-адреса незначащий — он контрольная сумма, а не часть
+ * Адреса, поэтому сверка регистронезависима.
+ */
+/**
+ * Повторённый Адрес удвоил бы деньги при формально полном Снимке: до появления
+ * списков этот класс ошибки был невозможен по типу, а списки его создали.
+ * Тождественность своя в каждом семействе: у EVM регистр — это контрольная
+ * сумма, а один TON-Адрес пишется тремя разными строками.
+ */
+function dedupeAddresses(
+  entries: WatchedAddress[],
+  identity: (address: string) => string,
+): WatchedAddress[] {
+  const seen = new Set<string>();
+  const unique: WatchedAddress[] = [];
+  for (const entry of entries) {
+    let key: string;
+    try {
+      key = identity(entry.address);
+    } catch {
+      // Нечитаемая запись оставляется как есть: пусть о ней скажет читалка,
+      // у которой хватит слов на внятную причину.
+      key = entry.address;
+    }
+    if (seen.has(key)) {
+      continue;
+    }
+    seen.add(key);
+    unique.push(entry);
+  }
+  return unique;
+}
+
+const sameString = (address: string): string => address;
+const lowercased = (address: string): string => address.toLowerCase();
+
+/**
+ * Источник, объявленный владельцем, но опрашивать который не о ком.
+ * Молча выбросить его нельзя: средства на нём просто исчезли бы из суммы
+ * при пустой Полноте. Поэтому он честно попадает в число не ответивших.
+ */
+function misconfiguredSource(id: string, title: string, kind: SourceKind, reason: string): Source {
+  return {
+    id,
+    title,
+    kind,
+    retriesInternally: true,
+    read: () => Promise.reject(new Error(reason)),
+  };
+}
+
+function perpDexAddresses(config: Config): WatchedAddress[] {
+  const declared = config.perpDexes?.addresses;
+  if (declared === undefined) {
+    return config.evmAddresses;
+  }
+  return dedupeAddresses(
+    declared.map((address) => {
+    const known = config.evmAddresses.find(
+      (entry) => entry.address.toLowerCase() === address.toLowerCase(),
+    );
+    // Адрес, не объявленный среди EVM-Адресов, всё равно читается: счёт
+    // на перп-дексе бывает привязан к Адресу, на котором он-чейн ничего
+    // не лежит. Ярлыка Кошелька у такого Адреса просто нет.
+      return known ?? { address };
+    }),
+    lowercased,
+  );
+}
+
+/**
  * Разворачивает конфигурацию в список Источников. Подсчёт Портфеля —
  * это обход этого списка: новый вид Источника добавляется сюда и не
  * трогает существующие.
+ *
+ * Число Источников не зависит от числа Адресов: Источник остаётся один
+ * на Сеть и читает все её Адреса сразу. Поэтому недоступность узла даёт одну
+ * запись в Полноте на Сеть, а не по одной на Адрес, и разрез по Источнику
+ * не растёт в разы от того, что владелец завёл ещё один Кошелёк.
  */
 export function listSources(config: Config): Source[] {
-  const sources: Source[] = config.networks
-    .filter((network) => network.enabled !== false)
-    .map((network) => evmSource(network, config.evmAddress));
+  // Пустой список Адресов означает выключенное семейство: EVM-Сети не
+  // спрашиваются вовсе и Полнота от этого не страдает. Один Адрес объявлен
+  // однократно и читается во всех включённых Сетях.
+  const sources: Source[] =
+    config.evmAddresses.length === 0
+      ? []
+      : config.networks
+          .filter((network) => network.enabled !== false)
+          .map((network) => evmSource(network, dedupeAddresses(config.evmAddresses, lowercased)));
 
-  // Незаданный Адрес означает выключенный Источник: его нет в списке вовсе,
+  // Пустой список Адресов означает выключенный Источник: его нет в списке вовсе,
   // поэтому blockstream не спрашивается и Полнота от этого не страдает.
-  if (config.bitcoinAddress !== undefined) {
-    sources.push(bitcoinSource(config.bitcoinAddress));
+  const bitcoinAddresses = config.bitcoinAddresses ?? [];
+  if (bitcoinAddresses.length > 0) {
+    sources.push(bitcoinSource(dedupeAddresses(bitcoinAddresses, sameString)));
   }
 
-  // Незаданный Адрес означает выключенный Источник: TronGrid не спрашивается
-  // вовсе и Полнота от этого не страдает. Адрес здесь свой: Tron не EVM-Сеть,
-  // и evmAddress ей не подходит.
-  if (config.tronAddress !== undefined) {
-    sources.push(tronSource(config.tronAddress, config.tronTokens ?? []));
+  // Пустой список Адресов означает выключенный Источник: TronGrid не
+  // спрашивается вовсе и Полнота от этого не страдает. Адреса здесь свои:
+  // Tron не EVM-Сеть, и EVM-Адреса ей не подходят.
+  const tronAddresses = config.tronAddresses ?? [];
+  if (tronAddresses.length > 0) {
+    sources.push(tronSource(dedupeAddresses(tronAddresses, sameString), config.tronTokens ?? []));
   }
 
-  // Незаданный Адрес означает выключенный Источник: узел Solana не спрашивается
-  // вовсе и Полнота от этого не страдает. Адрес здесь свой: Solana не EVM-Сеть,
-  // и evmAddress ей не подходит.
-  if (config.solanaAddress !== undefined) {
-    sources.push(solanaSource(config.solanaAddress, config.solanaTokens ?? []));
+  // Пустой список Адресов означает выключенный Источник: узел Solana не
+  // спрашивается вовсе и Полнота от этого не страдает. Адреса здесь свои:
+  // Solana не EVM-Сеть, и EVM-Адреса ей не подходят.
+  const solanaAddresses = config.solanaAddresses ?? [];
+  if (solanaAddresses.length > 0) {
+    sources.push(solanaSource(dedupeAddresses(solanaAddresses, sameString), config.solanaTokens ?? []));
   }
 
-  // Незаданный Адрес означает выключенный Источник: toncenter не спрашивается
-  // вовсе и Полнота от этого не страдает. Адрес здесь свой: TON не EVM-Сеть,
-  // и evmAddress ей не подходит.
-  if (config.tonAddress !== undefined) {
-    sources.push(tonSource(config.tonAddress, config.tonTokens ?? []));
+  // Пустой список Адресов означает выключенный Источник: toncenter не
+  // спрашивается вовсе и Полнота от этого не страдает. Адреса здесь свои:
+  // TON не EVM-Сеть, и EVM-Адреса ей не подходят.
+  const tonAddresses = config.tonAddresses ?? [];
+  if (tonAddresses.length > 0) {
+    sources.push(tonSource(dedupeAddresses(tonAddresses, (address) => tonRawAddress(address, "Адрес TON")), config.tonTokens ?? []));
   }
 
   // Незаданный остаток означает выключенный Источник: его нет в списке вовсе,
-  // поэтому он не может оказаться и в числе не ответивших.
+  // поэтому он не может оказаться и в числе не ответивших. Адреса у биржи нет
+  // вовсе — это не он-чейн Источник, и списки Адресов его не касаются.
   if (config.bybitHoldingUsd !== undefined) {
     sources.push(bybitSource(config.bybitHoldingUsd));
   }
 
-  // Оба перп-декса читаются по тому же EVM-Адресу и без ключей. Невключённого
-  // Источника нет в списке вовсе, поэтому он не может оказаться и в числе
-  // не ответивших.
+  // Оба перп-декса читаются по EVM-Адресам и без ключей. Невключённого
+  // Источника нет в списке вовсе. А вот включённый, но оставшийся без Адресов,
+  // молча пропасть не должен: он честно попадает в число не ответивших,
+  // иначе средства на нём исчезли бы из суммы при пустой Полноте.
+  const perpAddresses = perpDexAddresses(config);
+  const noPerpAddresses =
+    "Источник включён в конфигурации, но не задан ни один EVM-Адрес для него";
   if (config.perpDexes?.hyperliquid === true) {
-    sources.push(hyperliquidSource(config.evmAddress, config.stableSymbols ?? []));
+    sources.push(
+      perpAddresses.length > 0
+        ? hyperliquidSource(perpAddresses, config.stableSymbols ?? [])
+        : misconfiguredSource("hyperliquid", "Hyperliquid", "perp-dex", noPerpAddresses),
+    );
   }
   if (config.perpDexes?.lighter === true) {
-    sources.push(lighterSource(config.evmAddress, config.stableSymbols ?? []));
+    sources.push(
+      perpAddresses.length > 0
+        ? lighterSource(perpAddresses, config.stableSymbols ?? [])
+        : misconfiguredSource("lighter", "Lighter", "perp-dex", noPerpAddresses),
+    );
   }
 
   return sources;

@@ -1,8 +1,15 @@
 import { describe, expect, it } from "vitest";
-import { encodeFunctionResult, parseAbi } from "viem";
+import { decodeFunctionData, encodeFunctionResult, parseAbi } from "viem";
 import { buildSnapshot, createPriceCache } from "./buildSnapshot";
 import { HttpError } from "./httpError";
-import type { Config, NetworkConfig, SolanaTokenAsset, TokenAsset, Transport } from "./types";
+import type {
+  Config,
+  NetworkConfig,
+  SolanaTokenAsset,
+  TokenAsset,
+  Transport,
+  TransportInit,
+} from "./types";
 
 const ethereum: NetworkConfig = {
   id: "ethereum",
@@ -35,8 +42,11 @@ const polygon: NetworkConfig = {
 /** Ретраи без ожидания: тесты не должны платить за нарастающую задержку. */
 const noWait = { attempts: 2, sleep: async () => {} };
 
+/** Один Адрес объявляется однократно и проверяется во всех включённых Сетях. */
+const evmAddress = "0x1111111111111111111111111111111111111111";
+
 const config: Config = {
-  evmAddress: "0x1111111111111111111111111111111111111111",
+  evmAddresses: [{ address: evmAddress }],
   networks: [ethereum],
 };
 
@@ -48,6 +58,57 @@ const multicall3Abi = parseAbi([
   "struct Result { bool success; bytes returnData; }",
   "function aggregate3(Call3[] calls) payable returns (Result[] returnData)",
 ]);
+
+/**
+ * Ответ мультиколла собираем теми же кодировщиками, что и запрос: узел отдаёт
+ * остатки ВСЕХ Адресов и ВСЕХ Активов Сети одним ответом, по вызову на пару
+ * Адрес×Актив. Порядок вызовов — по Адресам, внутри Адреса нативная монета
+ * первой.
+ *
+ * Нативный остаток и остаток токена кодируются одинаково: и getEthBalance
+ * у Multicall3, и balanceOf у токена возвращают одно 256-битное слово.
+ *
+ * null означает неудавшийся вызов: Актив НЕ прочитан, а не равен нулю.
+ */
+function evmBalances(amounts: (bigint | null)[]): { result: string } {
+  return {
+    result: encodeFunctionResult({
+      abi: multicall3Abi,
+      functionName: "aggregate3",
+      result: amounts.map((amount) => ({
+        success: amount !== null,
+        returnData:
+          amount === null
+            ? "0x"
+            : encodeFunctionResult({ abi: erc20Abi, functionName: "balanceOf", result: amount }),
+      })),
+    }),
+  };
+}
+
+/** Оба вызова мультиколла принимают один Адрес: и остаток токена, и нативный. */
+const balanceCallAbi = parseAbi([
+  "function balanceOf(address owner) view returns (uint256)",
+  "function getEthBalance(address addr) view returns (uint256)",
+]);
+
+/**
+ * По каким Адресам узел спрошен об остатках — разбором тела запроса. Опечатка
+ * в передаче Адреса дала бы ноль Холдингов, неотличимый от честного
+ * «на Адресе пусто», поэтому спрошенное проверяется, а не подразумевается.
+ *
+ * Регистр приводится к нижнему: у EVM-адреса он контрольная сумма, а не часть
+ * самого Адреса, и кодировщик возвращает свою запись, а не нашу.
+ */
+function askedAddresses(init: TransportInit | undefined): string[] {
+  const body = JSON.parse(init!.body!) as { method: string; params: unknown[] };
+  expect(body.method).toBe("eth_call");
+  const { data } = (body.params as { data: `0x${string}` }[])[0]!;
+  const [calls] = decodeFunctionData({ abi: multicall3Abi, data }).args;
+  return calls.map((call) =>
+    decodeFunctionData({ abi: balanceCallAbi, data: call.callData }).args[0].toLowerCase(),
+  );
+}
 
 type Route = unknown | (() => unknown);
 
@@ -73,7 +134,7 @@ describe("buildSnapshot", () => {
       config,
       fakeTransport({
         // 1.5 ETH в wei
-        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
         [PRICES]: { ethereum: { usd: 2000 } },
       }),
     );
@@ -89,7 +150,7 @@ describe("buildSnapshot", () => {
     const snapshot = await buildSnapshot(
       config,
       fakeTransport({
-        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
         [PRICES]: { ethereum: { usd: 2000 } },
       }),
     );
@@ -102,39 +163,36 @@ describe("buildSnapshot", () => {
   it("спрашивает у узлов именно объявленный EVM-Адрес", async () => {
     // Без этой проверки опечатка в передаче Адреса дала бы ноль Холдингов,
     // который неотличим от честного «на Адресе пусто».
-    const asked: unknown[] = [];
+    const asked: string[] = [];
     const transport: Transport = async (url, init) => {
       if (url.includes(PRICES)) {
         return { ethereum: { usd: 2000 }, "polygon-ecosystem-token": { usd: 0.5 } };
       }
-      const body = JSON.parse(init!.body!) as { method: string; params: unknown[] };
-      asked.push({ url, method: body.method, params: body.params });
-      return { result: "0x14d1120d7b160000" };
+      asked.push(url);
+      expect(askedAddresses(init)).toEqual([evmAddress]);
+      return evmBalances([1_500_000_000_000_000_000n]);
     };
 
     await buildSnapshot(
-      { evmAddress: config.evmAddress, networks: [ethereum, polygon] },
+      { evmAddresses: config.evmAddresses, networks: [ethereum, polygon] },
       transport,
       noWait,
     );
 
+    // Один Адрес объявлен один раз и прочитан в обеих включённых Сетях,
+    // по одному запросу на Сеть.
+    expect(new Set(asked).size).toBe(2);
     expect(asked).toHaveLength(2);
-    for (const call of asked as { method: string; params: unknown[] }[]) {
-      expect(call.method).toBe("eth_getBalance");
-      expect(call.params[0]).toBe(config.evmAddress);
-    }
-    // Один Адрес объявлен один раз и прочитан в обеих включённых Сетях.
-    expect(new Set((asked as { url: string }[]).map((call) => call.url)).size).toBe(2);
   });
 
   it("складывает стоимости Холдингов в общую стоимость Портфеля", async () => {
     const snapshot = await buildSnapshot(
-      { evmAddress: config.evmAddress, networks: [ethereum, polygon] },
+      { evmAddresses: config.evmAddresses, networks: [ethereum, polygon] },
       fakeTransport({
         // 1.5 ETH по $2000 = $3000
-        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
         // 100 POL по $0.5 = $50
-        "polygon-bor-rpc.publicnode.com": { result: "0x56bc75e2d63100000" },
+        "polygon-bor-rpc.publicnode.com": evmBalances([100_000_000_000_000_000_000n]),
         [PRICES]: { ethereum: { usd: 2000 }, "polygon-ecosystem-token": { usd: 0.5 } },
       }),
     );
@@ -147,7 +205,7 @@ describe("buildSnapshot", () => {
       config,
       fakeTransport({
         // 1234567890123456789 wei: приведение к числу с плавающей точкой дало бы ...800
-        "ethereum-rpc.publicnode.com": { result: "0x112210f47de98115" },
+        "ethereum-rpc.publicnode.com": evmBalances([1_234_567_890_123_456_789n]),
         [PRICES]: { ethereum: { usd: 2000 } },
       }),
     );
@@ -161,7 +219,7 @@ describe("buildSnapshot", () => {
     const snapshot = await buildSnapshot(
       config,
       fakeTransport({
-        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
         [PRICES]: { ethereum: { usd: 2000 } },
       }),
       { now: () => now },
@@ -175,11 +233,11 @@ describe("buildSnapshot", () => {
       const requests: string[] = [];
 
       await buildSnapshot(
-        { evmAddress: config.evmAddress, networks: [ethereum, polygon] },
+        { evmAddresses: config.evmAddresses, networks: [ethereum, polygon] },
         fakeTransport(
           {
-            "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
-            "polygon-bor-rpc.publicnode.com": { result: "0x56bc75e2d63100000" },
+            "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
+            "polygon-bor-rpc.publicnode.com": evmBalances([100_000_000_000_000_000_000n]),
             [PRICES]: { ethereum: { usd: 2000 }, "polygon-ecosystem-token": { usd: 0.5 } },
           },
           requests,
@@ -193,7 +251,7 @@ describe("buildSnapshot", () => {
       const requests: string[] = [];
       const transport = fakeTransport(
         {
-          "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+          "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
           [PRICES]: { ethereum: { usd: 2000 } },
         },
         requests,
@@ -212,7 +270,7 @@ describe("buildSnapshot", () => {
       const requests: string[] = [];
       const transport = fakeTransport(
         {
-          "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+          "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
           [PRICES]: { ethereum: { usd: 2000 } },
         },
         requests,
@@ -230,7 +288,7 @@ describe("buildSnapshot", () => {
     it("не запоминает отсутствие цены как цену", async () => {
       let priceKnown = false;
       const transport = fakeTransport({
-        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
         [PRICES]: () => (priceKnown ? { ethereum: { usd: 2000 } } : {}),
       });
       const priceCache = createPriceCache();
@@ -247,14 +305,14 @@ describe("buildSnapshot", () => {
 });
 
 describe("Полнота", () => {
-  const bothNetworks = { evmAddress: config.evmAddress, networks: [ethereum, polygon] };
+  const bothNetworks = { evmAddresses: config.evmAddresses, networks: [ethereum, polygon] };
 
   it("считает данные полными, когда все Источники ответили", async () => {
     const snapshot = await buildSnapshot(
       bothNetworks,
       fakeTransport({
-        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
-        "polygon-bor-rpc.publicnode.com": { result: "0x56bc75e2d63100000" },
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
+        "polygon-bor-rpc.publicnode.com": evmBalances([100_000_000_000_000_000_000n]),
         [PRICES]: { ethereum: { usd: 2000 }, "polygon-ecosystem-token": { usd: 0.5 } },
       }),
       noWait,
@@ -267,7 +325,7 @@ describe("Полнота", () => {
     const snapshot = await buildSnapshot(
       bothNetworks,
       fakeTransport({
-        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
         "polygon-bor-rpc.publicnode.com": () => {
           throw new Error("узел недоступен");
         },
@@ -293,7 +351,7 @@ describe("Полнота", () => {
           if (attempts === 1) {
             throw new Error("разовый таймаут");
           }
-          return { result: "0x14d1120d7b160000" };
+          return evmBalances([1_500_000_000_000_000_000n]);
         },
         [PRICES]: { ethereum: { usd: 2000 } },
       }),
@@ -328,7 +386,7 @@ describe("Полнота", () => {
     const snapshot = await buildSnapshot(
       bothNetworks,
       fakeTransport({
-        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
         "polygon-bor-rpc.publicnode.com": () => new Promise(() => {}),
         [PRICES]: { ethereum: { usd: 2000 } },
       }),
@@ -343,7 +401,7 @@ describe("Полнота", () => {
     const snapshot = await buildSnapshot(
       config,
       fakeTransport({
-        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
         [PRICES]: () => {
           throw new Error("CoinGecko недоступен");
         },
@@ -360,7 +418,7 @@ describe("Полнота", () => {
     const snapshot = await buildSnapshot(
       config,
       fakeTransport({
-        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
         [PRICES]: () => {
           throw new Error("429");
         },
@@ -376,7 +434,7 @@ describe("Полнота", () => {
     const snapshot = await buildSnapshot(
       config,
       fakeTransport({
-        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
         [PRICES]: { ethereum: { usd: 2000 } },
       }),
       noWait,
@@ -406,30 +464,13 @@ describe("токены Сети", () => {
   };
 
   const withTokens: Config = {
-    evmAddress: config.evmAddress,
+    evmAddresses: config.evmAddresses,
     networks: [{ ...ethereum, tokens: [usdt, usdc] }],
   };
 
-  /** Ответ мультиколла собираем теми же кодировщиками, что и запрос. */
-  function multicallResponse(amounts: (bigint | null)[]): { result: string } {
-    return {
-      result: encodeFunctionResult({
-        abi: multicall3Abi,
-        functionName: "aggregate3",
-        result: amounts.map((amount) => ({
-          success: amount !== null,
-          returnData:
-            amount === null
-              ? "0x"
-              : encodeFunctionResult({ abi: erc20Abi, functionName: "balanceOf", result: amount }),
-        })),
-      }),
-    };
-  }
-
-  /** Различает eth_getBalance и eth_call к одному и тому же узлу. */
-  function evmTransport(nativeWei: string, tokenAmounts: (bigint | null)[]): Transport {
-    return async (url, init) => {
+  /** Нативный остаток и остатки токенов Сети — одним ответом на один запрос. */
+  function evmTransport(nativeWei: bigint, tokenAmounts: (bigint | null)[]): Transport {
+    return async (url) => {
       if (url.includes("api.coingecko.com")) {
         return url.includes("token_price")
           ? {
@@ -438,10 +479,7 @@ describe("токены Сети", () => {
             }
           : { ethereum: { usd: 2000 } };
       }
-      const body = JSON.parse(init!.body!) as { method: string };
-      return body.method === "eth_getBalance"
-        ? { result: nativeWei }
-        : multicallResponse(tokenAmounts);
+      return evmBalances([nativeWei, ...tokenAmounts]);
     };
   }
 
@@ -449,7 +487,7 @@ describe("токены Сети", () => {
     // 1.5 ETH по $2000, 250 USDT и 1000 USDC по $1 => 3000 + 250 + 1000
     const snapshot = await buildSnapshot(
       withTokens,
-      evmTransport("0x14d1120d7b160000", [250_000_000n, 1_000_000_000n]),
+      evmTransport(1_500_000_000_000_000_000n, [250_000_000n, 1_000_000_000n]),
       noWait,
     );
 
@@ -463,7 +501,7 @@ describe("токены Сети", () => {
   });
 
   it("оставляет Стабильный актив стабильным, даже когда он торгуется по $0.87", async () => {
-    const depegged: Transport = async (url, init) => {
+    const depegged: Transport = async (url) => {
       if (url.includes("api.coingecko.com")) {
         return url.includes("token_price")
           ? {
@@ -473,10 +511,7 @@ describe("токены Сети", () => {
             }
           : { ethereum: { usd: 2000 } };
       }
-      const body = JSON.parse(init!.body!) as { method: string };
-      return body.method === "eth_getBalance"
-        ? { result: "0x0" }
-        : multicallResponse([0n, 1_000_000_000n]);
+      return evmBalances([0n, 0n, 1_000_000_000n]);
     };
 
     const snapshot = await buildSnapshot(withTokens, depegged, noWait);
@@ -491,7 +526,7 @@ describe("токены Сети", () => {
   it("не показывает Актив с нулевым остатком", async () => {
     const snapshot = await buildSnapshot(
       withTokens,
-      evmTransport("0x14d1120d7b160000", [0n, 1_000_000_000n]),
+      evmTransport(1_500_000_000_000_000_000n, [0n, 1_000_000_000n]),
       noWait,
     );
 
@@ -501,7 +536,7 @@ describe("токены Сети", () => {
   it("не выдаёт непрочитанный Актив за нулевой остаток", async () => {
     const snapshot = await buildSnapshot(
       withTokens,
-      evmTransport("0x14d1120d7b160000", [null, 1_000_000_000n]),
+      evmTransport(1_500_000_000_000_000_000n, [null, 1_000_000_000n]),
       noWait,
     );
 
@@ -514,12 +549,12 @@ describe("токены Сети", () => {
     const requests: string[] = [];
     const snapshot = await buildSnapshot(
       {
-        evmAddress: config.evmAddress,
+        evmAddresses: config.evmAddresses,
         networks: [{ ...ethereum, enabled: false }, polygon],
       },
       fakeTransport(
         {
-          "polygon-bor-rpc.publicnode.com": { result: "0x56bc75e2d63100000" },
+          "polygon-bor-rpc.publicnode.com": evmBalances([100_000_000_000_000_000_000n]),
           [PRICES]: { "polygon-ecosystem-token": { usd: 0.5 } },
         },
         requests,
@@ -532,9 +567,222 @@ describe("токены Сети", () => {
   });
 });
 
+/**
+ * Смысл трекера — дашборд всех средств на всех Кошельках, поэтому Адресов
+ * в каждом семействе Сетей может быть сколько угодно. Здесь проверяется
+ * EVM: один Адрес объявляется однократно и читается во всех включённых Сетях,
+ * а число Источников и число запросов от числа Адресов не растёт.
+ */
+describe("несколько EVM-Адресов", () => {
+  const cold = { address: "0xc01d000000000000000000000000000000000001", wallet: "холодный" };
+  const hot = { address: "0x8077000000000000000000000000000000000002", wallet: "торговый" };
+  const spare = { address: "0x5aae000000000000000000000000000000000003" };
+
+  const usdt: TokenAsset = {
+    key: "ethereum:0xdac17f958d2ee523a2206206994597c13d831ec7",
+    symbol: "USDT",
+    decimals: 6,
+    stable: true,
+    price: { kind: "coin", id: "tether" },
+    contract: "0xdAC17F958D2ee523a2206206994597C13D831ec7",
+  };
+
+  it("не удваивает деньги, когда Адрес повторён в списке", async () => {
+    // До появления списков этот класс ошибки был невозможен по типу.
+    // Регистр в EVM — это контрольная сумма, поэтому две записи одного
+    // Адреса разным регистром считаются одной.
+    const asked: string[] = [];
+    const snapshot = await buildSnapshot(
+      {
+        evmAddresses: [cold, { address: cold.address.toUpperCase().replace("0X", "0x") }, cold],
+        networks: [ethereum],
+      },
+      fakeTransport(
+        {
+          "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
+          [PRICES]: { ethereum: { usd: 2000 } },
+        },
+        asked,
+      ),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toHaveLength(1);
+    expect(snapshot.totalValueUsd).toBe(3000);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("читает два Адреса в двух Сетях и даёт четыре группы Холдингов", async () => {
+    const snapshot = await buildSnapshot(
+      { evmAddresses: [cold, hot], networks: [ethereum, polygon] },
+      fakeTransport({
+        // Порядок вызовов мультиколла — по Адресам: сперва холодный, затем торговый.
+        "ethereum-rpc.publicnode.com": evmBalances([
+          1_500_000_000_000_000_000n,
+          500_000_000_000_000_000n,
+        ]),
+        "polygon-bor-rpc.publicnode.com": evmBalances([
+          100_000_000_000_000_000_000n,
+          200_000_000_000_000_000_000n,
+        ]),
+        [PRICES]: { ethereum: { usd: 2000 }, "polygon-ecosystem-token": { usd: 0.5 } },
+      }),
+      noWait,
+    );
+
+    // Четыре группы: две Сети на два Адреса. Средства обоих Кошельков
+    // складываются в один Портфель — ради этого трекер и существует.
+    expect(
+      snapshot.holdings.map((holding) => `${holding.sourceId}:${holding.wallet}`),
+    ).toEqual([
+      "ethereum:холодный",
+      "ethereum:торговый",
+      "polygon:холодный",
+      "polygon:торговый",
+    ]);
+    expect(snapshot.holdings.map((holding) => holding.address)).toEqual([
+      cold.address,
+      hot.address,
+      cold.address,
+      hot.address,
+    ]);
+    // 1.5 и 0.5 ETH по $2000 плюс 100 и 200 POL по $0.5.
+    expect(snapshot.totalValueUsd).toBe(4150);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("доносит ярлык Кошелька до Холдинга", async () => {
+    // Ярлык нужен разрезам, чтобы подписывать Адреса словами владельца,
+    // а не шестнадцатеричными цифрами. Заглядывать за ним в конфигурацию
+    // значило бы досчитывать разрез, поэтому он едет в самом Холдинге.
+    const snapshot = await buildSnapshot(
+      { evmAddresses: [cold, spare], networks: [ethereum] },
+      fakeTransport({
+        "ethereum-rpc.publicnode.com": evmBalances([
+          1_500_000_000_000_000_000n,
+          1_000_000_000_000_000_000n,
+        ]),
+        [PRICES]: { ethereum: { usd: 2000 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings[0]!.wallet).toBe("холодный");
+    // Ярлык необязателен: Адрес без него остаётся Адресом.
+    expect(snapshot.holdings[1]!.wallet).toBeUndefined();
+    // В подсчёт ярлык не входит: сумма та же, что и без него.
+    expect(snapshot.totalValueUsd).toBe(5000);
+  });
+
+  it("читает все Адреса Сети одним мультиколлом", async () => {
+    // Источник остаётся один на Сеть: запрос на пару Сеть×Адрес плодил бы
+    // и обращения, и строки в Полноте пропорционально числу Кошельков.
+    const requests: string[] = [];
+    const asked: string[][] = [];
+    const transport: Transport = async (url, init) => {
+      if (url.includes(PRICES)) {
+        return { ethereum: { usd: 2000 }, tether: { usd: 1 } };
+      }
+      requests.push(url);
+      asked.push(askedAddresses(init));
+      return evmBalances([
+        1_500_000_000_000_000_000n,
+        250_000_000n,
+        500_000_000_000_000_000n,
+        100_000_000n,
+        0n,
+        0n,
+      ]);
+    };
+
+    const snapshot = await buildSnapshot(
+      {
+        evmAddresses: [cold, hot, spare],
+        networks: [{ ...ethereum, tokens: [usdt] }],
+      },
+      transport,
+      noWait,
+    );
+
+    // Один запрос на Сеть при трёх Адресах и двух Активах.
+    expect(requests).toHaveLength(1);
+    expect(asked[0]).toEqual([
+      cold.address,
+      cold.address,
+      hot.address,
+      hot.address,
+      spare.address,
+      spare.address,
+    ]);
+    expect(snapshot.holdings.map((holding) => holding.asset.symbol)).toEqual([
+      "ETH",
+      "USDT",
+      "ETH",
+      "USDT",
+    ]);
+  });
+
+  it("даёт одну запись в Полноте на недоступную Сеть, а не по одной на Адрес", async () => {
+    const snapshot = await buildSnapshot(
+      { evmAddresses: [cold, hot, spare], networks: [ethereum, polygon] },
+      fakeTransport({
+        "ethereum-rpc.publicnode.com": evmBalances([
+          1_500_000_000_000_000_000n,
+          0n,
+          0n,
+        ]),
+        "polygon-bor-rpc.publicnode.com": () => {
+          throw new Error("узел недоступен");
+        },
+        [PRICES]: { ethereum: { usd: 2000 } },
+      }),
+      noWait,
+    );
+
+    // Недоступность узла относится ко всей Сети: три строки вместо одной
+    // сделали бы Полноту нечитаемой ровно тогда, когда её важно прочитать.
+    expect(snapshot.unavailableSources).toHaveLength(1);
+    expect(snapshot.unavailableSources[0]!.sourceId).toBe("polygon");
+    expect(snapshot.totalValueUsd).toBe(3000);
+  });
+
+  it("не портит Снимок пустым Адресом рядом с непустым", async () => {
+    const snapshot = await buildSnapshot(
+      { evmAddresses: [cold, hot], networks: [ethereum] },
+      fakeTransport({
+        // Холодный Кошелёк пуст, торговый — нет.
+        "ethereum-rpc.publicnode.com": evmBalances([0n, 2_000_000_000_000_000_000n]),
+        [PRICES]: { ethereum: { usd: 2000 } },
+      }),
+      noWait,
+    );
+
+    // Пустой Адрес — успех с нулём Холдингов, а не недоступный Источник:
+    // Актив с нулевым остатком в Снимок не попадает.
+    expect(snapshot.holdings).toHaveLength(1);
+    expect(snapshot.holdings[0]!.address).toBe(hot.address);
+    expect(snapshot.holdings[0]!.wallet).toBe("торговый");
+    expect(snapshot.unavailableSources).toEqual([]);
+    expect(snapshot.totalValueUsd).toBe(4000);
+  });
+
+  it("считает семейство без единого Адреса выключенным, а не недоступным", async () => {
+    const requests: string[] = [];
+    const snapshot = await buildSnapshot(
+      { evmAddresses: [], networks: [ethereum, polygon] },
+      fakeTransport({ [PRICES]: {} }, requests),
+      noWait,
+    );
+
+    expect(requests).toEqual([]);
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+});
+
 describe("Bybit ручным вводом", () => {
   const withBybit: Config = {
-    evmAddress: config.evmAddress,
+    evmAddresses: config.evmAddresses,
     networks: [ethereum],
     bybitHoldingUsd: 500,
   };
@@ -548,7 +796,7 @@ describe("Bybit ручным вводом", () => {
     const snapshot = await buildSnapshot(
       withBybit,
       fakeTransport({
-        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
         [PRICES]: { ethereum: { usd: 2000 } },
       }),
       noWait,
@@ -568,7 +816,7 @@ describe("Bybit ручным вводом", () => {
     };
 
     const snapshot = await buildSnapshot(
-      { evmAddress: config.evmAddress, networks: [], bybitHoldingUsd: 500 },
+      { evmAddresses: config.evmAddresses, networks: [], bybitHoldingUsd: 500 },
       countingTransport,
       noWait,
     );
@@ -581,7 +829,7 @@ describe("Bybit ручным вводом", () => {
 
   it("даёт Холдингу вид Источника «биржа» и оставляет его без Адреса", async () => {
     const snapshot = await buildSnapshot(
-      { evmAddress: config.evmAddress, networks: [], bybitHoldingUsd: 500 },
+      { evmAddresses: config.evmAddresses, networks: [], bybitHoldingUsd: 500 },
       forbiddenTransport,
       noWait,
     );
@@ -595,7 +843,7 @@ describe("Bybit ручным вводом", () => {
 
   it("не теряет центы вписанного остатка", async () => {
     const snapshot = await buildSnapshot(
-      { evmAddress: config.evmAddress, networks: [], bybitHoldingUsd: 1234.56 },
+      { evmAddresses: config.evmAddresses, networks: [], bybitHoldingUsd: 1234.56 },
       forbiddenTransport,
       noWait,
     );
@@ -608,7 +856,7 @@ describe("Bybit ручным вводом", () => {
     const snapshot = await buildSnapshot(
       config,
       fakeTransport({
-        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
         [PRICES]: { ethereum: { usd: 2000 } },
       }),
       noWait,
@@ -621,7 +869,7 @@ describe("Bybit ручным вводом", () => {
 
   it("считает нулевой остаток успехом с нулём Холдингов, а не недоступным Источником", async () => {
     const snapshot = await buildSnapshot(
-      { evmAddress: config.evmAddress, networks: [], bybitHoldingUsd: 0 },
+      { evmAddresses: config.evmAddresses, networks: [], bybitHoldingUsd: 0 },
       forbiddenTransport,
       noWait,
     );
@@ -660,9 +908,9 @@ describe("Bitcoin", () => {
 
   /** Только Bitcoin: EVM-Сети здесь ничего не проверяют. */
   const onlyBitcoin: Config = {
-    evmAddress: config.evmAddress,
+    evmAddresses: config.evmAddresses,
     networks: [],
-    bitcoinAddress,
+    bitcoinAddresses: [{ address: bitcoinAddress }],
   };
 
   it("считает остаток Адреса как разницу полученного и потраченного", async () => {
@@ -740,9 +988,9 @@ describe("Bitcoin", () => {
 
   it("перечисляет Bitcoin среди не ответивших, когда blockstream недоступен", async () => {
     const snapshot = await buildSnapshot(
-      { evmAddress: config.evmAddress, networks: [ethereum], bitcoinAddress },
+      { evmAddresses: config.evmAddresses, networks: [ethereum], bitcoinAddresses: [{ address: bitcoinAddress }] },
       fakeTransport({
-        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
         [BLOCKSTREAM]: () => {
           throw new Error("blockstream недоступен");
         },
@@ -797,7 +1045,7 @@ describe("Bitcoin", () => {
       config,
       fakeTransport(
         {
-          "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+          "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
           [PRICES]: { ethereum: { usd: 2000 } },
         },
         requests,
@@ -807,6 +1055,35 @@ describe("Bitcoin", () => {
 
     expect(requests.some((url) => url.includes(BLOCKSTREAM))).toBe(false);
     expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("читает несколько Адресов одним Источником", async () => {
+    // Батча у blockstream нет, поэтому запрос идёт на каждый Адрес, но Источник
+    // остаётся один: недоступность узла — одна запись в Полноте, а не три.
+    const second = "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq";
+
+    const snapshot = await buildSnapshot(
+      {
+        ...onlyBitcoin,
+        bitcoinAddresses: [
+          { address: bitcoinAddress, wallet: "холодный" },
+          { address: second, wallet: "торговый" },
+        ],
+      },
+      fakeTransport({
+        [bitcoinAddress]: addressStats({ chainFunded: 250_000_000, chainSpent: 100_000_000 }),
+        // Второй Кошелёк пуст: это ноль Холдингов, а не недоступный Источник.
+        [second]: addressStats({ chainFunded: 0, chainSpent: 0 }),
+        [PRICES]: { bitcoin: { usd: 50_000 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => [holding.address, holding.wallet])).toEqual([
+      [bitcoinAddress, "холодный"],
+    ]);
+    expect(snapshot.unavailableSources).toEqual([]);
+    expect(snapshot.totalValueUsd).toBe(75_000);
   });
 });
 
@@ -844,7 +1121,7 @@ function perpTransport(routes: Record<string, Route>, log?: string[]): Transport
 
 describe("Hyperliquid", () => {
   const onlyHyperliquid: Config = {
-    evmAddress: config.evmAddress,
+    evmAddresses: config.evmAddresses,
     networks: [],
     perpDexes: { hyperliquid: true },
   };
@@ -1082,7 +1359,7 @@ describe("Hyperliquid", () => {
     const holding = snapshot.holdings[0]!;
     expect(holding.sourceId).toBe("hyperliquid");
     expect(holding.sourceKind).toBe("perp-dex");
-    expect(holding.address).toBe(config.evmAddress);
+    expect(holding.address).toBe(evmAddress);
     // Число знаков у спотового USDC на Hyperliquid — восемь, а не шесть,
     // поэтому ключ агрегации несёт в себе Источник.
     expect(holding.asset.decimals).toBe(8);
@@ -1093,7 +1370,7 @@ describe("Hyperliquid", () => {
     const snapshot = await buildSnapshot(
       { ...onlyHyperliquid, networks: [ethereum] },
       perpTransport({
-        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
         spotClearinghouseState: () => {
           throw new Error("Hyperliquid недоступен");
         },
@@ -1110,7 +1387,7 @@ describe("Hyperliquid", () => {
 
 describe("Lighter", () => {
   const onlyLighter: Config = {
-    evmAddress: config.evmAddress,
+    evmAddresses: config.evmAddresses,
     networks: [],
     perpDexes: { lighter: true },
   };
@@ -1134,7 +1411,7 @@ describe("Lighter", () => {
   function account(assets: FakeAsset[], extra: Record<string, unknown> = {}) {
     return {
       account_index: 3,
-      l1_address: config.evmAddress,
+      l1_address: evmAddress,
       collateral: "0.610000",
       total_asset_value: "0.61",
       available_balance: "0.610000",
@@ -1340,7 +1617,7 @@ describe("Lighter", () => {
     const snapshot = await buildSnapshot(
       { ...onlyLighter, networks: [ethereum] },
       perpTransport({
-        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
         "/account": () => {
           throw new HttpError(`${LIGHTER}/api/v1/account`, 500, undefined);
         },
@@ -1401,7 +1678,7 @@ describe("Lighter", () => {
     const holding = snapshot.holdings[0]!;
     expect(holding.sourceId).toBe("lighter");
     expect(holding.sourceKind).toBe("perp-dex");
-    expect(holding.address).toBe(config.evmAddress);
+    expect(holding.address).toBe(evmAddress);
     expect(holding.asset.key).toBe("lighter:USDC");
   });
 
@@ -1421,18 +1698,39 @@ describe("Lighter", () => {
 
     const asked = requests.find((request) => request.includes("/account"))!;
     expect(asked).toContain("by=l1_address");
-    expect(asked).toContain(config.evmAddress);
+    expect(asked).toContain(evmAddress);
   });
 });
 
 describe("перп-дексы вместе", () => {
   const bothPerpDexes: Config = {
-    evmAddress: config.evmAddress,
+    evmAddresses: config.evmAddresses,
     networks: [],
     perpDexes: { hyperliquid: true, lighter: true },
   };
 
   const spotMeta = { tokens: [{ name: "USDC", index: 0, weiDecimals: 8, szDecimals: 8 }] };
+
+  it("не даёт включённому перп-дексу молча пропасть без Адресов", async () => {
+    // Владелец закомментировал единственную строку в addresses. Источник
+    // объявлен включённым, средства на нём есть, но спрашивать не о ком —
+    // молча выбросить его значило бы занизить сумму при пустой Полноте.
+    const snapshot = await buildSnapshot(
+      {
+        evmAddresses: [],
+        networks: [],
+        perpDexes: { hyperliquid: true, lighter: true, addresses: [] },
+      },
+      fakeTransport({ [PRICES]: {} }),
+      noWait,
+    );
+
+    expect(snapshot.unavailableSources.map((source) => source.sourceId).sort()).toEqual([
+      "hyperliquid",
+      "lighter",
+    ]);
+    expect(snapshot.unavailableSources[0]!.reason).toContain("не задан ни один EVM-Адрес");
+  });
 
   const hyperliquidSpot = {
     balances: [{ coin: "USDC", token: 0, total: "2.0", hold: "0.0", entryNtl: "0.0" }],
@@ -1508,7 +1806,7 @@ describe("перп-дексы вместе", () => {
   it("не спрашивает невключённые перп-дексы", async () => {
     const requests: string[] = [];
     const snapshot = await buildSnapshot(
-      { evmAddress: config.evmAddress, networks: [] },
+      { evmAddresses: config.evmAddresses, networks: [] },
       perpTransport({}, requests),
       noWait,
     );
@@ -1516,6 +1814,150 @@ describe("перп-дексы вместе", () => {
     expect(requests).toEqual([]);
     expect(snapshot.unavailableSources).toEqual([]);
     expect(snapshot.totalValueUsd).toBe(0);
+  });
+
+  /**
+   * Счёт на перп-дексе обычно привязан к одному Адресу, поэтому Адреса для них
+   * задаются явно, а перебор всех остаётся умолчанием: при переезде средств
+   * конфигурацию править не придётся.
+   */
+  describe("несколько EVM-Адресов", () => {
+    const cold = { address: "0xc01d000000000000000000000000000000000001", wallet: "холодный" };
+    const hot = { address: "0x8077000000000000000000000000000000000002", wallet: "торговый" };
+
+    /** Спот есть только у торгового Кошелька; у холодного счёта нет вовсе. */
+    function perpAddressTransport(log: string[]): Transport {
+      return async (url, init) => {
+        if (url.includes(PRICES)) {
+          return { "usd-coin": { usd: 1 } };
+        }
+        if (url.includes(HYPERLIQUID)) {
+          const body = JSON.parse(init!.body!) as { type: string; user?: string };
+          log.push(`hyperliquid ${body.type}${body.user === undefined ? "" : ` ${body.user}`}`);
+          if (body.type === "spotMeta") {
+            return spotMeta;
+          }
+          if (body.type === "clearinghouseState") {
+            return EMPTY_PERP;
+          }
+          return body.user === hot.address ? hyperliquidSpot : { balances: [] };
+        }
+        if (url.includes("/assetDetails")) {
+          log.push("lighter assetDetails");
+          return lighterDetails;
+        }
+        const asked = new URL(url).searchParams.get("value")!;
+        log.push(`lighter ${asked}`);
+        if (asked !== hot.address) {
+          // Так Lighter отвечает про Адрес без счёта: статус 400 и код в теле.
+          throw new HttpError(url, 400, { code: 21100, message: "account not found" });
+        }
+        return lighterAccount;
+      };
+    }
+
+    it("читает перп-дексы по всем EVM-Адресам, когда явных не указано", async () => {
+      const log: string[] = [];
+
+      const snapshot = await buildSnapshot(
+        { evmAddresses: [cold, hot], networks: [], perpDexes: { hyperliquid: true, lighter: true } },
+        perpAddressTransport(log),
+        noWait,
+      );
+
+      // Перебор всех Адресов — безопасное умолчание: Адрес без счёта честно
+      // даёт ноль Холдингов, а не недоступный Источник.
+      expect(log.filter((entry) => entry.startsWith("hyperliquid clearinghouseState"))).toEqual([
+        `hyperliquid clearinghouseState ${cold.address}`,
+        `hyperliquid clearinghouseState ${hot.address}`,
+      ]);
+      expect(log.filter((entry) => entry.startsWith("lighter 0x"))).toEqual([
+        `lighter ${cold.address}`,
+        `lighter ${hot.address}`,
+      ]);
+
+      // Средства нашлись только на торговом Кошельке — и подписаны им.
+      expect(
+        snapshot.holdings.map((holding) => `${holding.sourceId}:${holding.wallet}`),
+      ).toEqual(["hyperliquid:торговый", "lighter:торговый"]);
+      expect(snapshot.holdings.map((holding) => holding.address)).toEqual([
+        hot.address,
+        hot.address,
+      ]);
+      expect(snapshot.unavailableSources).toEqual([]);
+    });
+
+    it("читает перп-дексы только по указанным Адресам", async () => {
+      const log: string[] = [];
+
+      const snapshot = await buildSnapshot(
+        {
+          evmAddresses: [cold, hot],
+          networks: [],
+          // Счёт привязан к торговому Кошельку: спрашивать про холодный —
+          // это два заведомо пустых запроса на каждое обновление.
+          perpDexes: { hyperliquid: true, lighter: true, addresses: [hot.address] },
+        },
+        perpAddressTransport(log),
+        noWait,
+      );
+
+      expect(log.filter((entry) => entry.includes(cold.address))).toEqual([]);
+      expect(log.filter((entry) => entry.startsWith("hyperliquid clearinghouseState"))).toEqual([
+        `hyperliquid clearinghouseState ${hot.address}`,
+      ]);
+      expect(log.filter((entry) => entry.startsWith("lighter 0x"))).toEqual([
+        `lighter ${hot.address}`,
+      ]);
+
+      // Ярлык Кошелька не переобъявляется: он взят у одноимённого EVM-Адреса.
+      expect(snapshot.holdings.map((holding) => holding.wallet)).toEqual([
+        "торговый",
+        "торговый",
+      ]);
+      expect(snapshot.totalValueUsd).toBe(5.25);
+    });
+
+    it("спрашивает описания Активов один раз на все Адреса", async () => {
+      const log: string[] = [];
+
+      await buildSnapshot(
+        {
+          evmAddresses: [cold, hot, { address: "0x5aae000000000000000000000000000000000003" }],
+          networks: [],
+          perpDexes: { hyperliquid: true, lighter: true },
+        },
+        perpAddressTransport(log),
+        noWait,
+      );
+
+      // Описания Активов от Адреса не зависят: спрашивать их на каждый Адрес
+      // значило бы платить запросом за каждый Кошелёк.
+      expect(log.filter((entry) => entry === "hyperliquid spotMeta")).toHaveLength(1);
+      expect(log.filter((entry) => entry === "lighter assetDetails")).toHaveLength(1);
+    });
+
+    it("даёт одну запись в Полноте на перп-декс, а не по одной на Адрес", async () => {
+      const snapshot = await buildSnapshot(
+        {
+          evmAddresses: [cold, hot],
+          networks: [],
+          perpDexes: { hyperliquid: true, lighter: true },
+        },
+        async (url) => {
+          if (url.includes(PRICES)) {
+            return {};
+          }
+          throw new HttpError(url, 503, undefined);
+        },
+        noWait,
+      );
+
+      expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual([
+        "hyperliquid",
+        "lighter",
+      ]);
+    });
   });
 });
 
@@ -1539,9 +1981,9 @@ describe("Tron", () => {
   };
 
   const onlyTron: Config = {
-    evmAddress: config.evmAddress,
+    evmAddresses: config.evmAddresses,
     networks: [],
-    tronAddress,
+    tronAddresses: [{ address: tronAddress }],
     tronTokens: [usdt],
   };
 
@@ -1818,7 +2260,7 @@ describe("Tron", () => {
     const snapshot = await buildSnapshot(
       // Та же форма, в которой лежит evmAddress: TronGrid принял бы её
       // и ответил успехом с пустым состоянием.
-      { ...onlyTron, tronAddress: "0xa614f803b6fd780986a42c78ec9c7f77e6ded13c" },
+      { ...onlyTron, tronAddresses: [{ address: "0xa614f803b6fd780986a42c78ec9c7f77e6ded13c" }] },
       tronTransport(
         {
           [TRONGRID]: notActivated,
@@ -1837,7 +2279,7 @@ describe("Tron", () => {
   it("не выдаёт опечатку в Адресе за пустой Адрес", async () => {
     const snapshot = await buildSnapshot(
       // Один символ изменён: контрольная сумма base58check не сходится.
-      { ...onlyTron, tronAddress: "TMuA6YqfCeX8EhbfYEg5y7S4DqzSJireY8" },
+      { ...onlyTron, tronAddresses: [{ address: "TMuA6YqfCeX8EhbfYEg5y7S4DqzSJireY8" }] },
       tronTransport({
         [TRONGRID]: notActivated,
         [PRICES]: { tron: { usd: 0.34 } },
@@ -1852,7 +2294,7 @@ describe("Tron", () => {
 
   it("принимает Адрес, записанный в hex с префиксом 41", async () => {
     const snapshot = await buildSnapshot(
-      { ...onlyTron, tronAddress: ownerHex },
+      { ...onlyTron, tronAddresses: [{ address: ownerHex }] },
       tronTransport({
         [`/v1/accounts/${ownerHex}`]: account({ balance: 35_216_519 }),
         [usdtHex]: balanceOf(0n),
@@ -1918,7 +2360,7 @@ describe("Tron", () => {
     const snapshot = await buildSnapshot(
       { ...onlyTron, networks: [ethereum] },
       tronTransport({
-        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
         [TRONGRID]: () => {
           throw new Error("TronGrid недоступен");
         },
@@ -1936,7 +2378,7 @@ describe("Tron", () => {
     const requests: string[] = [];
 
     const snapshot = await buildSnapshot(
-      { evmAddress: config.evmAddress, networks: [], tronTokens: [usdt] },
+      { evmAddresses: config.evmAddresses, networks: [], tronTokens: [usdt] },
       tronTransport({ [TRONGRID]: notActivated }, requests),
       noWait,
     );
@@ -1965,6 +2407,48 @@ describe("Tron", () => {
 
     expect(snapshot.holdings[0]!.priceUsd).toBe(0.999977);
     expect(snapshot.unpricedAssets).toEqual([]);
+  });
+
+  it("читает несколько Адресов одним Источником", async () => {
+    // Второй Адрес записан в hex с префиксом 41 — TronGrid принимает обе записи.
+    const secondHex = "41f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0";
+    const asked: string[] = [];
+
+    const snapshot = await buildSnapshot(
+      {
+        ...onlyTron,
+        tronAddresses: [
+          { address: tronAddress, wallet: "холодный" },
+          { address: secondHex, wallet: "торговый" },
+        ],
+      },
+      async (url, init) => {
+        if (url.includes(PRICES)) {
+          return { tron: { usd: 0.3 }, tether: { usd: 1 } };
+        }
+        if (url.includes("/v1/accounts/")) {
+          asked.push(url.slice(url.lastIndexOf("/") + 1));
+          return url.includes(ownerHex) ? account({ balance: 1_000_000 }) : notActivated;
+        }
+        const owner = (JSON.parse(init!.body!) as { owner_address: string }).owner_address;
+        asked.push(`balanceOf ${owner}`);
+        return balanceOf(owner === ownerHex ? 3_100_000n : 0n);
+      },
+      noWait,
+    );
+
+    // Оба Адреса спрошены одним Источником, каждый — своим запросом.
+    expect(asked).toEqual([
+      ownerHex,
+      `balanceOf ${ownerHex}`,
+      secondHex,
+      `balanceOf ${secondHex}`,
+    ]);
+    // Пустой Адрес рядом с непустым не даёт Холдингов и не портит Полноту.
+    expect(
+      snapshot.holdings.map((holding) => `${holding.asset.symbol}:${holding.wallet}`),
+    ).toEqual(["TRX:холодный", "USDT:холодный"]);
+    expect(snapshot.unavailableSources).toEqual([]);
   });
 });
 
@@ -2017,9 +2501,9 @@ describe("Solana", () => {
   };
 
   const onlySolana: Config = {
-    evmAddress: config.evmAddress,
+    evmAddresses: config.evmAddresses,
     networks: [],
-    solanaAddress,
+    solanaAddresses: [{ address: solanaAddress }],
     solanaTokens: [solanaUsdc, solanaUsdt],
   };
 
@@ -2195,7 +2679,7 @@ describe("Solana", () => {
     const requests: string[] = [];
 
     const snapshot = await buildSnapshot(
-      { ...onlySolana, solanaAddress: pyusdOwner, solanaTokens: [pyusd] },
+      { ...onlySolana, solanaAddresses: [{ address: pyusdOwner }], solanaTokens: [pyusd] },
       solanaTransport(
         node(0, {
           [pyusdAta]: tokenAccount(pyusdMint, "7000000", 6, {
@@ -2294,7 +2778,7 @@ describe("Solana", () => {
 
   it("не вычитает удержанную комиссию Token-2022 из остатка владельца", async () => {
     const snapshot = await buildSnapshot(
-      { ...onlySolana, solanaAddress: pyusdOwner, solanaTokens: [pyusd] },
+      { ...onlySolana, solanaAddresses: [{ address: pyusdOwner }], solanaTokens: [pyusd] },
       solanaTransport(
         node(0, {
           [pyusdAta]: tokenAccount(pyusdMint, "7000000", 6, {
@@ -2320,7 +2804,7 @@ describe("Solana", () => {
   it("не выдаёт нечитаемый Адрес за пустой Адрес", async () => {
     const snapshot = await buildSnapshot(
       // В поле Solana попал EVM-Адрес: в base58 нет ни «0», ни «x».
-      { ...onlySolana, solanaAddress: config.evmAddress },
+      { ...onlySolana, solanaAddresses: [{ address: evmAddress }] },
       solanaTransport(node(0), solanaPrices),
       noWait,
     );
@@ -2544,7 +3028,7 @@ describe("Solana", () => {
           return { ...solanaPrices, ethereum: { usd: 2000 } };
         }
         if (url.includes("ethereum-rpc")) {
-          return { result: "0x14d1120d7b160000" };
+          return evmBalances([1_500_000_000_000_000_000n]);
         }
         throw new HttpError(url, 503, undefined);
       },
@@ -2560,13 +3044,122 @@ describe("Solana", () => {
     const requests: string[] = [];
 
     const snapshot = await buildSnapshot(
-      { evmAddress: config.evmAddress, networks: [], solanaTokens: [solanaUsdc] },
+      { evmAddresses: config.evmAddresses, networks: [], solanaTokens: [solanaUsdc] },
       solanaTransport(node(0), solanaPrices, requests),
       noWait,
     );
 
     expect(requests).toEqual([]);
     expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  /**
+   * Несколько Адресов нужны не только в EVM: у владельца несколько Кошельков
+   * и здесь. Правило то же — Источник остаётся один на Сеть.
+   */
+  describe("несколько Адресов", () => {
+    /** Второй Адрес владельца и адрес его токен-аккаунта под USDC. */
+    const second = pyusdOwner;
+    const secondUsdcAta = "5CT2yBVWbMyTqV6vZCBYojKRu2BNCo7Vnu4EKHQ68Biw";
+
+    /** Лампорты у каждого Адреса свои: общий ответ прятал бы, где чьи деньги. */
+    function nodes(
+      lamportsByAddress: Record<string, number>,
+      accounts: Record<string, unknown> = {},
+    ): SolanaAnswer {
+      return (method, params) => {
+        if (method === "getBalance") {
+          const address = params[0] as string;
+          return node(lamportsByAddress[address] ?? 0, accounts)(method, params);
+        }
+        return node(0, accounts)(method, params);
+      };
+    }
+
+    const twoAddresses: Config = {
+      ...onlySolana,
+      solanaAddresses: [
+        { address: solanaAddress, wallet: "холодный" },
+        { address: second, wallet: "торговый" },
+      ],
+      solanaTokens: [solanaUsdc],
+    };
+
+    it("читает Активы обоих Адресов одним Источником", async () => {
+      const requests: string[] = [];
+
+      const snapshot = await buildSnapshot(
+        twoAddresses,
+        solanaTransport(
+          nodes(
+            { [solanaAddress]: 2_500_000_000, [second]: 1_000_000_000 },
+            {
+              [usdcAta]: tokenAccount(usdcMint, "1093243450", 6),
+              [secondUsdcAta]: tokenAccount(usdcMint, "7000000", 6, { owner: second }),
+            },
+          ),
+          solanaPrices,
+          requests,
+        ),
+        noWait,
+      );
+
+      // Нативные остатки обоих Адресов и оба токен-аккаунта — одним батчем.
+      expect(requests.filter((url) => url.includes(SOLANA))).toHaveLength(1);
+      expect(
+        snapshot.holdings.map((holding) => `${holding.asset.symbol}:${holding.wallet}`),
+      ).toEqual(["SOL:холодный", "SOL:торговый", "USDC:холодный", "USDC:торговый"]);
+      expect(snapshot.holdings.map((holding) => holding.amount)).toEqual([
+        2_500_000_000n,
+        1_000_000_000n,
+        1_093_243_450n,
+        7_000_000n,
+      ]);
+      expect(snapshot.holdings.map((holding) => holding.address)).toEqual([
+        solanaAddress,
+        second,
+        solanaAddress,
+        second,
+      ]);
+      expect(snapshot.unavailableSources).toEqual([]);
+    });
+
+    it("не портит Снимок пустым Адресом рядом с непустым", async () => {
+      const snapshot = await buildSnapshot(
+        twoAddresses,
+        solanaTransport(
+          // Второй Кошелёк пуст: ни SOL, ни токен-аккаунта.
+          nodes({ [solanaAddress]: 2_500_000_000 }, {
+            [usdcAta]: tokenAccount(usdcMint, "1093243450", 6),
+          }),
+          solanaPrices,
+        ),
+        noWait,
+      );
+
+      // Пустой Адрес — успех с нулём Холдингов, а не недоступный Источник.
+      expect(snapshot.holdings.map((holding) => holding.wallet)).toEqual([
+        "холодный",
+        "холодный",
+      ]);
+      expect(snapshot.unavailableSources).toEqual([]);
+    });
+
+    it("даёт одну запись в Полноте на недоступный узел, а не по одной на Адрес", async () => {
+      const snapshot = await buildSnapshot(
+        twoAddresses,
+        async (url) => {
+          if (url.includes(PRICES)) {
+            return solanaPrices;
+          }
+          throw new HttpError(url, 503, undefined);
+        },
+        noWait,
+      );
+
+      expect(snapshot.unavailableSources).toHaveLength(1);
+      expect(snapshot.unavailableSources[0]!.sourceId).toBe("solana");
+    });
   });
 });
 
@@ -2597,9 +3190,9 @@ describe("TON", () => {
   };
 
   const onlyTon: Config = {
-    evmAddress: config.evmAddress,
+    evmAddresses: config.evmAddresses,
     networks: [],
-    tonAddress: tonAddressEq,
+    tonAddresses: [{ address: tonAddressEq }],
     tonTokens: [tonUsdt],
   };
 
@@ -2644,6 +3237,35 @@ describe("TON", () => {
     };
   }
 
+  it("не удваивает деньги, когда один Адрес записан EQ- и сырой формой", async () => {
+    // Один и тот же Адрес TON пишется тремя разными строками. Без сверки
+    // по канонической форме владелец получил бы тройную сумму
+    // при формально полном Снимке.
+    const snapshot = await buildSnapshot(
+      {
+        ...onlyTon,
+        tonAddresses: [
+          { address: tonAddressEq },
+          { address: tonAddressUq },
+          { address: tonAddressRaw },
+        ],
+      },
+      fakeTransport({
+        accountStates: accountStates("1592538879646426"),
+        "jetton/wallets": jettonWallets([{ balance: "45845070617049" }]),
+        [PRICES]: tonPrices,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toHaveLength(2);
+    expect(snapshot.holdings.map((holding) => holding.amount)).toEqual([
+      1_592_538_879_646_426n,
+      45_845_070_617_049n,
+    ]);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
   it("читает TON и jetton-Активы фиксированного списка", async () => {
     const snapshot = await buildSnapshot(
       onlyTon,
@@ -2682,7 +3304,7 @@ describe("TON", () => {
     expect(snapshot.holdings[0]!.valueUsd).toBe(2);
   });
 
-  it("приводит EQ- и UQ-запись одного Адреса к одному ключу агрегации", async () => {
+  it("спрашивает узел сырой формой, а Холдингу оставляет запись владельца", async () => {
     const requests: string[] = [];
     const routes = {
       accountStates: accountStates("1000000000"),
@@ -2692,15 +3314,16 @@ describe("TON", () => {
 
     const bounceable = await buildSnapshot(onlyTon, fakeTransport(routes, requests), noWait);
     const nonBounceable = await buildSnapshot(
-      { ...onlyTon, tonAddress: tonAddressUq },
+      { ...onlyTon, tonAddresses: [{ address: tonAddressUq }] },
       fakeTransport(routes, requests),
       noWait,
     );
 
-    // Одна и та же запись Адреса: иначе один Холдинг разъехался бы на два.
-    expect(bounceable.holdings[0]!.address).toBe(tonAddressRaw);
-    expect(nonBounceable.holdings[0]!.address).toBe(tonAddressRaw);
-    // И спрошено тоже одно и то же, а не две разные строки.
+    // В Холдинге — та строка, которую владелец вписал и видит в своём
+    // кошельке: канонизированную сырую форму он не узнал бы в разрезе.
+    expect(bounceable.holdings[0]!.address).toBe(tonAddressEq);
+    expect(nonBounceable.holdings[0]!.address).toBe(tonAddressUq);
+    // А спрошено одно и то же: у узла обе записи канонизируются в сырую.
     expect(requests.filter((url) => url.includes(tonAddressEq))).toEqual([]);
     expect(requests.filter((url) => url.includes(tonAddressUq))).toEqual([]);
   });
@@ -2999,7 +3622,7 @@ describe("TON", () => {
     const requests: string[] = [];
 
     const snapshot = await buildSnapshot(
-      { ...onlyTon, tonAddress: "EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2M" },
+      { ...onlyTon, tonAddresses: [{ address: "EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2M" }] },
       fakeTransport(
         {
           accountStates: accountStates("1592538879646426"),
@@ -3018,7 +3641,7 @@ describe("TON", () => {
 
   it("отвергает EVM-Адрес вместо тихого нуля", async () => {
     const snapshot = await buildSnapshot(
-      { ...onlyTon, tonAddress: config.evmAddress },
+      { ...onlyTon, tonAddresses: [{ address: evmAddress }] },
       fakeTransport({
         accountStates: accountStates("1592538879646426"),
         "jetton/wallets": jettonWallets([]),
@@ -3039,7 +3662,7 @@ describe("TON", () => {
           return { ...tonPrices, ethereum: { usd: 2000 } };
         }
         if (url.includes("ethereum-rpc")) {
-          return { result: "0x14d1120d7b160000" };
+          return evmBalances([1_500_000_000_000_000_000n]);
         }
         // Так выглядит недоступность toncenter: HTTP 429 с телом про лимит.
         throw new HttpError(url, 429, { ok: false, result: "Ratelimit exceed", code: 429 });
@@ -3057,12 +3680,63 @@ describe("TON", () => {
     const requests: string[] = [];
 
     const snapshot = await buildSnapshot(
-      { evmAddress: config.evmAddress, networks: [], tonTokens: [tonUsdt] },
+      { evmAddresses: config.evmAddresses, networks: [], tonTokens: [tonUsdt] },
       fakeTransport({ [PRICES]: tonPrices }, requests),
       noWait,
     );
 
     expect(requests).toEqual([]);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("читает несколько Адресов одним Источником", async () => {
+    const secondRaw = "0:1111111111111111111111111111111111111111111111111111111111111111";
+    const asked: string[] = [];
+
+    const snapshot = await buildSnapshot(
+      {
+        ...onlyTon,
+        tonAddresses: [
+          { address: tonAddressEq, wallet: "холодный" },
+          { address: secondRaw, wallet: "торговый" },
+        ],
+      },
+      async (url) => {
+        if (url.includes(PRICES)) {
+          return tonPrices;
+        }
+        const query = new URL(url).searchParams;
+        if (url.includes("accountStates")) {
+          const owner = query.get("address")!;
+          asked.push(owner);
+          return accountStates("1592538879646426", owner.toUpperCase());
+        }
+        const owner = query.get("owner_address")!;
+        asked.push(`jetton ${owner}`);
+        return jettonWallets([
+          { balance: owner === secondRaw ? "0" : "45845070617049", owner: owner.toUpperCase() },
+        ]);
+      },
+      noWait,
+    );
+
+    // Оба Адреса канонизированы в сырую форму и спрошены одним Источником.
+    expect(asked).toEqual([
+      tonAddressRaw,
+      `jetton ${tonAddressRaw}`,
+      secondRaw,
+      `jetton ${secondRaw}`,
+    ]);
+    expect(
+      snapshot.holdings.map((holding) => `${holding.asset.symbol}:${holding.wallet}`),
+    ).toEqual(["TON:холодный", "USDT:холодный", "TON:торговый"]);
+    // В Холдингах — записи владельца, а не канонизированные: одну он дал
+    // в EQ-форме, другую сразу сырой, и обе должны вернуться как есть.
+    expect(snapshot.holdings.map((holding) => holding.address)).toEqual([
+      tonAddressEq,
+      tonAddressEq,
+      secondRaw,
+    ]);
     expect(snapshot.unavailableSources).toEqual([]);
   });
 });

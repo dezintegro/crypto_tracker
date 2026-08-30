@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { byAsset, bySource, bySourceKind, byStability } from "./slices";
+import { NO_ADDRESS_TITLE, byAddress, byAsset, bySource, bySourceKind, byStability } from "./slices";
 import type { Asset, Holding, Snapshot } from "./types";
 
 /**
@@ -54,6 +54,8 @@ const usd: Asset = {
 };
 
 const address = "0x1111111111111111111111111111111111111111";
+/** Второй Кошелёк владельца: тот же EVM-Адрес объявлен один раз на все Сети. */
+const secondAddress = "0x2222222222222222222222222222222222222222";
 
 const holdings: Holding[] = [
   {
@@ -273,6 +275,46 @@ describe("разрез по Источнику", () => {
 
     expect(slice.rows.reduce((total, row) => total + row.share, 0)).toBeCloseTo(1, 10);
   });
+
+  it("показывает в раскрытии Адрес каждой строки", () => {
+    // Источник читает все Адреса своей Сети сразу: без раскрытия холодный
+    // и торговый Кошелёк в одной Сети слиплись бы в одну строку.
+    const slice = bySource(
+      snapshotOf([
+        { ...holdings[1]!, wallet: "холодный" },
+        {
+          ...holdings[1]!,
+          address: secondAddress,
+          wallet: "торговый",
+          amount: 250_000_000n,
+          valueUsd: 250,
+        },
+      ]),
+    );
+
+    expect(slice.rows).toHaveLength(1);
+    expect(slice.rows[0]!.places.map((place) => [place.address, place.wallet, place.valueUsd])).toEqual([
+      [address, "холодный", 1000],
+      [secondAddress, "торговый", 250],
+    ]);
+  });
+
+  it("несёт в раскрытии Актив и количество, а не одну стоимость", () => {
+    const slice = bySource(snapshot);
+    const ethereum = slice.rows.find((row) => row.sourceId === "ethereum")!;
+
+    expect(ethereum.places.map((place) => [place.symbol, place.amount, place.decimals])).toEqual([
+      ["ETH", 1_500_000_000_000_000_000n, 18],
+      ["USDC", 1_000_000_000n, 6],
+    ]);
+  });
+
+  it("оставляет строку биржи без Адреса, а не с пустым", () => {
+    const slice = bySource(snapshot);
+    const bybit = slice.rows.find((row) => row.sourceId === "bybit")!;
+
+    expect(bybit.places.every((place) => place.address === undefined)).toBe(true);
+  });
 });
 
 describe("разрез по Активу", () => {
@@ -299,6 +341,7 @@ describe("разрез по Активу", () => {
         sourceKind: "onchain",
         address,
         assetKey: ethereumUsdc.key,
+        symbol: "USDC",
         amount: 1_000_000_000n,
         decimals: 6,
         priceUsd: 1,
@@ -310,6 +353,7 @@ describe("разрез по Активу", () => {
         sourceKind: "perp-dex",
         address,
         assetKey: hyperliquidUsdc.key,
+        symbol: "USDC",
         amount: 25_000_000_000n,
         decimals: 8,
         priceUsd: 1,
@@ -353,6 +397,184 @@ describe("разрез по Активу", () => {
 
     expect(slice.rows.reduce((total, row) => total + row.share, 0)).toBeCloseTo(1, 10);
   });
+
+  it("сводит один Актив с нескольких Адресов в строку, показывая Адреса в раскрытии", () => {
+    // У владельца несколько Кошельков в одной Сети: строка Актива должна быть
+    // одна, а раскрытие — показывать, на каком Адресе сколько лежит.
+    const second = secondAddress;
+    const slice = byAsset({
+      ...snapshot,
+      holdings: [
+        { ...holdings[1]!, wallet: "холодный" },
+        {
+          ...holdings[1]!,
+          address: second,
+          wallet: "торговый",
+          amount: 250_000_000n,
+          valueUsd: 250,
+        },
+      ],
+      totalValueUsd: 1250,
+    });
+
+    expect(slice.rows).toHaveLength(1);
+    const usdc = slice.rows[0]!;
+    expect(usdc.valueUsd).toBe(1250);
+    // Ярлык Кошелька доехал из Холдинга: разрезу незачем заглядывать
+    // в конфигурацию, чтобы подписать Адрес словами владельца.
+    expect(usdc.places.map((place) => [place.address, place.wallet, place.amount])).toEqual([
+      [address, "холодный", 1_000_000_000n],
+      [second, "торговый", 250_000_000n],
+    ]);
+  });
+
+  it("оставляет место без ярлыка, когда владелец его не дал", () => {
+    const slice = byAsset(snapshot);
+    const usdc = slice.rows.find((row) => row.symbol === "USDC")!;
+
+    // Ярлык необязателен: без него раскрытие показывает сам Адрес.
+    expect(usdc.places.every((place) => place.wallet === undefined)).toBe(true);
+  });
+});
+
+/** Один EVM-Адрес во всех шести включённых EVM-Сетях: объявлен однократно. */
+const sixNetworks: Holding[] = [
+  ["ethereum", "Ethereum", 600],
+  ["arbitrum", "Arbitrum One", 500],
+  ["base", "Base", 400],
+  ["bsc", "BNB Chain", 300],
+  ["polygon", "Polygon", 200],
+  ["optimism", "Optimism", 100],
+].map(([sourceId, sourceTitle, valueUsd]) => ({
+  sourceId: sourceId as string,
+  sourceTitle: sourceTitle as string,
+  sourceKind: "onchain",
+  address,
+  asset: eth,
+  amount: 1_000_000_000_000_000_000n,
+  priceUsd: valueUsd as number,
+  valueUsd: valueUsd as number,
+}));
+
+describe("разрез по Адресу", () => {
+  it("даёт стоимость каждого Адреса по убыванию", () => {
+    const slice = byAddress(
+      snapshotOf([
+        { ...holdings[1]!, address: secondAddress, valueUsd: 250 },
+        holdings[0]!,
+        holdings[1]!,
+      ]),
+    );
+
+    expect(slice.rows.map((row) => [row.address, row.valueUsd])).toEqual([
+      // 3000 ETH плюс 1000 USDC на первом Адресе против 250 на втором.
+      [address, 4000],
+      [secondAddress, 250],
+    ]);
+    expect(slice.rows.map((row) => row.share)).toEqual([4000 / 4250, 250 / 4250]);
+  });
+
+  it("подписывает Адрес ярлыком Кошелька, когда владелец его задал", () => {
+    const slice = byAddress(
+      snapshotOf([
+        { ...holdings[1]!, wallet: "холодный" },
+        { ...holdings[1]!, address: secondAddress, wallet: "торговый", valueUsd: 250 },
+      ]),
+    );
+
+    expect(slice.rows.map((row) => [row.wallet, row.title])).toEqual([
+      ["холодный", "холодный"],
+      ["торговый", "торговый"],
+    ]);
+  });
+
+  it("оставляет Адрес без ярлыка и подписывает строку им самим", () => {
+    const slice = byAddress(snapshotOf([holdings[1]!]));
+
+    expect(slice.rows[0]!.wallet).toBeUndefined();
+    // Сокращать Адрес — дело границы отображения, а не разреза.
+    expect(slice.rows[0]!.title).toBe(address);
+    expect(slice.rows[0]!.address).toBe(address);
+  });
+
+  it("сводит один EVM-Адрес, встреченный в шести Сетях, в одну строку", () => {
+    const slice = byAddress(snapshotOf(sixNetworks));
+
+    // Строка про Адрес, а не про пару Адрес—Сеть: шесть Холдингов, одна строка.
+    expect(slice.rows).toHaveLength(1);
+    expect(slice.rows[0]!.address).toBe(address);
+    expect(slice.rows[0]!.valueUsd).toBe(2100);
+  });
+
+  it("показывает в раскрытии, в каких Сетях Адрес набрался", () => {
+    const slice = byAddress(snapshotOf(sixNetworks));
+
+    expect(slice.rows[0]!.sources.map((source) => [source.title, source.valueUsd])).toEqual([
+      ["Ethereum", 600],
+      ["Arbitrum One", 500],
+      ["Base", 400],
+      ["BNB Chain", 300],
+      ["Polygon", 200],
+      ["Optimism", 100],
+    ]);
+  });
+
+  it("показывает в раскрытии Активы на Адресе и их стоимости", () => {
+    const slice = byAddress(
+      snapshotOf([holdings[0]!, holdings[1]!, { ...holdings[3]!, address }]),
+    );
+    const row = slice.rows[0]!;
+
+    expect(row.assets.map((asset) => [asset.symbol, asset.valueUsd, asset.share])).toEqual([
+      ["ETH", 3000, 3000 / 4250],
+      // USDC Сети и USDC перп-декса — один Актив по котировке, две записи
+      // раскрытия: знаков у них шесть и восемь, количества не складываются.
+      ["USDC", 1250, 1250 / 4250],
+    ]);
+    expect(row.assets[1]!.places.map((place) => [place.sourceTitle, place.amount, place.decimals])).toEqual([
+      ["Ethereum", 1_000_000_000n, 6],
+      ["Hyperliquid", 25_000_000_000n, 8],
+    ]);
+  });
+
+  it("собирает Источники без Адреса в отдельную группу, а не выбрасывает их", () => {
+    const slice = byAddress(snapshot);
+
+    // Ни пустой строки вместо Адреса, ни потерянных денег: сумма строк
+    // разреза равна сумме Портфеля.
+    expect(slice.rows.map((row) => [row.address, row.title, row.valueUsd])).toEqual([
+      [address, address, 4750],
+      [undefined, NO_ADDRESS_TITLE, 250],
+    ]);
+    expect(slice.rows.reduce((total, row) => total + row.valueUsd, 0)).toBe(
+      snapshot.totalValueUsd,
+    );
+  });
+
+  it("не заводит группу без Адреса, когда таких Холдингов нет", () => {
+    const slice = byAddress(snapshotOf([holdings[0]!]));
+
+    expect(slice.rows.map((row) => row.title)).toEqual([address]);
+  });
+
+  it("складывает доли Адресов в единицу", () => {
+    const slice = byAddress(snapshot);
+
+    expect(slice.rows.reduce((total, row) => total + row.share, 0)).toBeCloseTo(1, 10);
+  });
+
+  it("помечает Адрес, часть Активов которого осталась без цены", () => {
+    const slice = byAddress(
+      snapshotOf([
+        holdings[1]!,
+        { ...holdings[0]!, priceUsd: undefined, valueUsd: undefined },
+      ]),
+    );
+
+    expect(slice.rows[0]!.hasUnpriced).toBe(true);
+    // Стоимость занижена ровно на Холдинг без цены, а не выдумана.
+    expect(slice.rows[0]!.valueUsd).toBe(1000);
+  });
 });
 
 describe("Полнота разрезов", () => {
@@ -368,6 +590,7 @@ describe("Полнота разрезов", () => {
       bySourceKind(incomplete),
       bySource(incomplete),
       byAsset(incomplete),
+      byAddress(incomplete),
     ]) {
       expect(slice.unavailableSources).toEqual(incomplete.unavailableSources);
       expect(slice.unpricedAssets).toEqual(incomplete.unpricedAssets);
@@ -379,6 +602,16 @@ describe("Полнота разрезов", () => {
 
     expect(slice.rows).toHaveLength(4);
     expect(slice.unavailableSources.map((source) => source.title)).toEqual(["Polygon"]);
+  });
+
+  it("не выдаёт неполный разрез по Адресу за полный", () => {
+    // Недоступная Сеть могла держать средства на этих же Адресах: строки
+    // на месте, но суммы у них занижены — и Полнота едет вместе с ними.
+    const slice = byAddress(incomplete);
+
+    expect(slice.rows.map((row) => row.title)).toEqual([address, NO_ADDRESS_TITLE]);
+    expect(slice.unavailableSources.map((source) => source.title)).toEqual(["Polygon"]);
+    expect(slice.unpricedAssets).toEqual(["HYPE"]);
   });
 });
 
