@@ -233,6 +233,12 @@ export function byStability(snapshot: Snapshot, depegThreshold = DEPEG_THRESHOLD
   // лежащий в трёх Источниках, — это одно предупреждение, а не три.
   const depegged = new Map<string, Depeg>();
   for (const holding of stable) {
+    // Актив, который и не обязан стоить доллар, на отвязку не проверяется:
+    // у него её нет. В стабильной доле он при этом остаётся — это
+    // долларовые средства владельца.
+    if (holding.asset.pegged === false) {
+      continue;
+    }
     const priceUsd = holding.priceUsd;
     // Актив без цены на отвязку не проверить: его не с чем сравнивать.
     // Он уже виден в unpricedAssets, и молча объявлять его привязанным нельзя.

@@ -3689,6 +3689,38 @@ describe("TON", () => {
     expect(snapshot.unavailableSources).toEqual([]);
   });
 
+  it("не увеличивает число запросов от числа отслеживаемых Активов", async () => {
+    // Регрессия: пока запрос шёл на каждый Актив каждого Адреса, добавление
+    // двух жетонов утроило их число, toncenter ответил 429, и весь TON выпал
+    // из Снимка — при том что Адрес и его средства никуда не делись.
+    const second: TokenAsset = {
+      key: "ton:0:2222222222222222222222222222222222222222222222222222222222222222",
+      symbol: "USDe",
+      decimals: 6,
+      stable: true,
+      price: { kind: "coin", id: "ethena-usde" },
+      contract: "0:2222222222222222222222222222222222222222222222222222222222222222",
+    };
+    const third: TokenAsset = { ...second, key: `${second.key}-3`, symbol: "sUSDe" };
+    let requests = 0;
+
+    await buildSnapshot(
+      { ...onlyTon, tonTokens: [...(onlyTon.tonTokens ?? []), second, third] },
+      async (url) => {
+        if (url.includes(PRICES)) {
+          return tonPrices;
+        }
+        requests += 1;
+        return url.includes("accountStates")
+          ? accountStates("1592538879646426")
+          : jettonWallets([{ balance: "45845070617049" }]);
+      },
+      noWait,
+    );
+
+    expect(requests).toBe(2);
+  });
+
   it("читает несколько Адресов одним Источником", async () => {
     const secondRaw = "0:1111111111111111111111111111111111111111111111111111111111111111";
     const asked: string[] = [];
@@ -3707,25 +3739,34 @@ describe("TON", () => {
         }
         const query = new URL(url).searchParams;
         if (url.includes("accountStates")) {
-          const owner = query.get("address")!;
-          asked.push(owner);
-          return accountStates("1592538879646426", owner.toUpperCase());
+          const owners = query.getAll("address");
+          asked.push(`состояния: ${owners.join(",")}`);
+          return {
+            accounts: owners.map((owner) => ({
+              address: owner.toUpperCase(),
+              balance: "1592538879646426",
+            })),
+          };
         }
-        const owner = query.get("owner_address")!;
-        asked.push(`jetton ${owner}`);
-        return jettonWallets([
-          { balance: owner === secondRaw ? "0" : "45845070617049", owner: owner.toUpperCase() },
-        ]);
+        const owners = query.getAll("owner_address");
+        asked.push(`кошельки: ${owners.join(",")}`);
+        return jettonWallets(
+          owners.map((owner) => ({
+            balance: owner === secondRaw ? "0" : "45845070617049",
+            owner: owner.toUpperCase(),
+          })),
+        );
       },
       noWait,
     );
 
-    // Оба Адреса канонизированы в сырую форму и спрошены одним Источником.
+    // Оба Адреса канонизированы в сырую форму и спрошены ДВУМЯ запросами
+    // на весь Источник, а не двумя на каждый Адрес: число запросов к toncenter
+    // не должно расти с числом Адресов — иначе бесплатный лимит выбивает
+    // Источник целиком.
     expect(asked).toEqual([
-      tonAddressRaw,
-      `jetton ${tonAddressRaw}`,
-      secondRaw,
-      `jetton ${secondRaw}`,
+      `состояния: ${tonAddressRaw},${secondRaw}`,
+      `кошельки: ${tonAddressRaw},${secondRaw}`,
     ]);
     expect(
       snapshot.holdings.map((holding) => `${holding.asset.symbol}:${holding.wallet}`),

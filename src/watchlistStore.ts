@@ -11,6 +11,16 @@ import type { Config } from "./domain/types";
  */
 const KEY = "crypto-tracker/watchlist/v1";
 
+/**
+ * Прошлое состояние Списка. Пишется перед каждой правкой, чтобы неверное
+ * движение — убранный не тот Адрес, восстановление не из той копии —
+ * можно было отменить, не собирая Список заново по памяти.
+ *
+ * Защищает от ошибки внутри приложения, но не от очистки данных сайта:
+ * от неё защищает только копия, вынесенная наружу.
+ */
+const PREVIOUS_KEY = "crypto-tracker/watchlist/previous/v1";
+
 export type Loaded = {
   list: Watchlist;
   /** Список взят из файла конфигурации: в браузере его ещё нет (ADR-0005). */
@@ -51,10 +61,27 @@ export function loadWatchlist(base: Config): Loaded {
 /** Ложь означает, что правка не переживёт перезагрузку, и об этом надо сказать. */
 export function saveWatchlist(list: Watchlist): boolean {
   try {
+    const previous = window.localStorage.getItem(KEY);
+    if (previous !== null) {
+      window.localStorage.setItem(PREVIOUS_KEY, previous);
+    }
     window.localStorage.setItem(KEY, encodeWatchlist(list));
     return true;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Список, каким он был до последней правки. undefined означает, что правок
+ * ещё не было — отменять нечего.
+ */
+export function loadPreviousWatchlist(): Watchlist | undefined {
+  try {
+    const raw = window.localStorage.getItem(PREVIOUS_KEY);
+    return raw === null ? undefined : decodeWatchlist(raw)?.list;
+  } catch {
+    return undefined;
   }
 }
 

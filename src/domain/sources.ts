@@ -893,6 +893,14 @@ function solanaSource(addresses: WatchedAddress[], tokens: SolanaTokenAsset[]): 
 const TONCENTER = "https://toncenter.com/api/v3";
 
 /**
+ * Выдержка между двумя запросами к toncenter. Без ключа он отдаёт ровно один
+ * запрос в секунду, и второй запрос вплотную к первому получает 429.
+ * С ключом (VITE_TONCENTER_API_KEY) лимит в десять раз выше, но секунда
+ * на весь Источник дешевле, чем разбор двух разных путей.
+ */
+const TON_MIN_INTERVAL_MS = 1100;
+
+/**
  * Нативная монета TON. Знаков девять, а не шесть «как у USDT на TON» и не
  * восемнадцать «как у EVM-нативок»: минимальная единица называется нанотон.
  * Подтверждено не памятью, а живым чейном: к стандартному переводу USDT
@@ -936,9 +944,30 @@ function sameTonAddress(left: unknown, right: string): boolean {
   return typeof left === "string" && left.toLowerCase() === right;
 }
 
-async function tonGet(path: string, query: Record<string, string>, context: ReadContext) {
+/**
+ * Запрос к toncenter. Параметры — списком пар, а не объектом: и address,
+ * и owner_address, и jetton_address повторяются, и именно на этом держится
+ * пакетное чтение — иначе число запросов росло бы с числом Адресов
+ * и Активов, и бесплатный лимит выбивал бы Источник целиком.
+ */
+async function tonGet(path: string, query: [string, string][], context: ReadContext) {
   const search = new URLSearchParams(query).toString();
   return context.transport(`${TONCENTER}/${path}?${search}`, { signal: context.signal });
+}
+
+/**
+ * Сколько пар «владелец × Актив» просить за раз. Каждая пара даёт не больше
+ * одного jetton-кошелька, поэтому limit равен числу пар точно — усечения
+ * ответа, а с ним и молчаливо занижённой суммы, случиться не может.
+ */
+const TON_MAX_PAIRS = 200;
+
+function chunked<T>(items: T[], size: number): T[][] {
+  const chunks: T[][] = [];
+  for (let at = 0; at < items.length; at += size) {
+    chunks.push(items.slice(at, at + size));
+  }
+  return chunks;
 }
 
 /**
@@ -950,25 +979,46 @@ async function tonGet(path: string, query: Record<string, string>, context: Read
  * нельзя: там тот же Адрес отдаёт "0" всегда, и код, переведённый с v2 на v3
  * без оглядки, читал бы balance у undefined.
  */
-async function tonNativeAmount(raw: string, context: ReadContext): Promise<bigint> {
-  const response = (await tonGet("accountStates", { address: raw }, context)) as {
-    accounts?: unknown;
-  };
-  const accounts = response.accounts;
-  if (!Array.isArray(accounts)) {
-    throw new Error("toncenter отдал состояние Адреса в TON не списком");
-  }
-  if (accounts.length === 0) {
-    return 0n;
+/**
+ * Нативные остатки всех Адресов — ОДНИМ запросом: toncenter принимает
+ * повторяющийся параметр address.
+ *
+ * Отсутствие Адреса в ответе — это НЕ отказ: так toncenter v3 отвечает
+ * про неинициализированный Адрес, то есть про ноль Холдингов с HTTP 200.
+ * Отличие от v2 существенное и смешивать версии в одной читалке нельзя:
+ * там тот же Адрес отдаёт "0" всегда.
+ */
+async function tonNativeAmounts(
+  raws: string[],
+  context: ReadContext,
+): Promise<Map<string, bigint>> {
+  const amounts = new Map<string, bigint>();
+
+  for (const chunk of chunked(raws, TON_MAX_PAIRS)) {
+    const response = (await tonGet(
+      "accountStates",
+      chunk.map((raw) => ["address", raw] as [string, string]),
+      context,
+    )) as { accounts?: unknown };
+
+    const accounts = response.accounts;
+    if (!Array.isArray(accounts)) {
+      throw new Error("toncenter отдал состояние Адреса в TON не списком");
+    }
+
+    for (const account of accounts as TonAccountState[]) {
+      // Ответ самопроверяем: он несёт Адрес, о котором рассказывает.
+      // Незапрошенный Адрес означает, что прочитано не то, что спрашивали,
+      // а не что средств нет, — влить такой остаток в Портфель нельзя.
+      const asked = chunk.find((raw) => sameTonAddress(account.address, raw));
+      if (asked === undefined) {
+        throw new Error(`toncenter отдал состояние Адреса ${String(account.address)}, о котором не спрашивали`);
+      }
+      amounts.set(asked, tonUnits(account.balance, "нативный остаток TON"));
+    }
   }
 
-  const account = accounts[0] as TonAccountState;
-  // Ответ самопроверяем: он несёт Адрес, о котором рассказывает. Расхождение
-  // означает, что прочитан не тот Адрес, а не что средств нет.
-  if (!sameTonAddress(account.address, raw)) {
-    throw new Error(`toncenter отдал состояние Адреса ${String(account.address)}, а не ${raw}`);
-  }
-  return tonUnits(account.balance, "нативный остаток TON");
+  return amounts;
 }
 
 /**
@@ -1007,64 +1057,109 @@ function tonDeclaredDecimals(metadata: unknown, master: string): number | undefi
   return undefined;
 }
 
+/** Ключ пары «владелец и мастер Актива» в пакетном ответе. */
+const tonPairKey = (owner: string, master: string): string => `${owner}|${master}`;
+
 /**
- * Остаток jetton-Актива на Адресе владельца.
+ * Остатки jetton-Активов на всех Адресах владельца — ОДНИМ запросом:
+ * toncenter принимает повторяющиеся owner_address и jetton_address.
  *
- * Фильтр по адресу мастера ложится ровно на фиксированный список Активов
- * (ADR-0002): перечисление всех jetton-кошельков владельца не используется.
- * На живом Адресе их сто семнадцать, среди них скам с подставными symbol
- * и один с нулевым остатком, и состав Снимка не должен зависеть от того,
- * что кто-то прислал владельцу.
+ * Фильтр по мастерам ложится ровно на фиксированный список Активов (ADR-0002):
+ * перечисление ВСЕХ jetton-кошельков владельца не используется. На живом
+ * Адресе их сто семнадцать, среди них скам с подставными symbol, и состав
+ * Снимка не должен зависеть от того, что кто-то прислал владельцу.
  *
  * Пустой список — это ноль Холдингов, а не недоступность Источника: у владельца
- * просто нет jetton-кошелька для этого Актива, и toncenter отвечает про это
- * успехом с HTTP 200.
+ * просто нет jetton-кошелька для этого Актива.
  */
-async function tonJettonAmount(
-  raw: string,
-  token: TokenAsset,
+async function tonJettonAmounts(
+  raws: string[],
+  tokens: TokenAsset[],
   context: ReadContext,
-): Promise<bigint> {
+): Promise<Map<string, bigint>> {
+  const amounts = new Map<string, bigint>();
+  if (tokens.length === 0 || raws.length === 0) {
+    return amounts;
+  }
+
   // Мастер канонизируется так же, как Адрес владельца: EQ-запись и UQ-запись
   // одного мастера — это один и тот же адрес, и сверять ответ надо с сырым.
-  const master = tonRawAddress(token.contract, `Адрес jetton-мастера Актива ${token.symbol}`);
+  const masters = tokens.map((token) => ({
+    token,
+    master: tonRawAddress(token.contract, `Адрес jetton-мастера Актива ${token.symbol}`),
+  }));
 
-  const response = (await tonGet(
-    "jetton/wallets",
-    { owner_address: raw, jetton_address: master, limit: "10" },
-    context,
-  )) as { jetton_wallets?: unknown; metadata?: unknown };
+  const perRequest = Math.max(1, Math.floor(TON_MAX_PAIRS / masters.length));
 
-  const wallets = response.jetton_wallets;
-  if (!Array.isArray(wallets)) {
-    throw new Error(`toncenter отдал jetton-кошельки Актива ${token.symbol} не списком`);
-  }
+  for (const chunk of chunked(raws, perRequest)) {
+    const query: [string, string][] = [
+      ...chunk.map((raw) => ["owner_address", raw] as [string, string]),
+      ...masters.map(({ master }) => ["jetton_address", master] as [string, string]),
+      // Пар не больше, чем произведение, а каждая даёт не больше одного
+      // кошелька: усечения ответа быть не может.
+      ["limit", String(chunk.length * masters.length)],
+    ];
 
-  const declared = tonDeclaredDecimals(response.metadata, master);
-  if (declared !== undefined && declared !== token.decimals) {
-    throw new Error(
-      `У Актива ${token.symbol} на чейне ${declared} знаков, а в конфигурации ${token.decimals}`,
-    );
-  }
+    const response = (await tonGet("jetton/wallets", query, context)) as {
+      jetton_wallets?: unknown;
+      metadata?: unknown;
+    };
 
-  let amount = 0n;
-  for (const wallet of wallets as TonJettonWallet[]) {
-    // Ответ самопроверяем: кошелёк несёт и владельца, и мастера. Без сверки
-    // ошибка фильтра влила бы в Портфель чужой остаток или чужой Актив.
-    if (!sameTonAddress(wallet.owner, raw)) {
-      throw new Error(
-        `toncenter отдал jetton-кошелёк владельца ${String(wallet.owner)}, а не ${raw}`,
-      );
+    const wallets = response.jetton_wallets;
+    if (!Array.isArray(wallets)) {
+      throw new Error("toncenter отдал jetton-кошельки не списком");
     }
-    if (!sameTonAddress(wallet.jetton, master)) {
-      throw new Error(
-        `toncenter отдал jetton-кошелёк Актива ${String(wallet.jetton)}, а не ${master}`,
-      );
+
+    // Число знаков берётся из конфигурации, а на чейн смотрят только чтобы
+    // поймать расхождение: у USDT на TON их шесть, у самого TON девять,
+    // и оба Актива живут в ОДНОМ Источнике.
+    for (const { token, master } of masters) {
+      const declared = tonDeclaredDecimals(response.metadata, master);
+      if (declared !== undefined && declared !== token.decimals) {
+        throw new Error(
+          `У Актива ${token.symbol} на чейне ${declared} знаков, а в конфигурации ${token.decimals}`,
+        );
+      }
     }
-    amount += tonUnits(wallet.balance, `остаток Актива ${token.symbol}`);
+
+    for (const wallet of wallets as TonJettonWallet[]) {
+      // Ответ самопроверяем: кошелёк несёт и владельца, и мастера. Без сверки
+      // ошибка фильтра влила бы в Портфель чужой остаток или чужой Актив,
+      // а при нескольких Адресах — записала бы средства не тому Адресу.
+      const owner = chunk.find((raw) => sameTonAddress(wallet.owner, raw));
+      if (owner === undefined) {
+        throw new Error(
+          `toncenter отдал jetton-кошелёк владельца ${String(wallet.owner)}, о котором не спрашивали`,
+        );
+      }
+      const found = masters.find(({ master }) => sameTonAddress(wallet.jetton, master));
+      if (found === undefined) {
+        throw new Error(
+          `toncenter отдал jetton-кошелёк Актива ${String(wallet.jetton)}, о котором не спрашивали`,
+        );
+      }
+
+      const key = tonPairKey(owner, found.master);
+      const amount = tonUnits(wallet.balance, `остаток Актива ${found.token.symbol}`);
+      amounts.set(key, (amounts.get(key) ?? 0n) + amount);
+    }
   }
-  return amount;
+
+  return amounts;
 }
+
+/**
+ * Сумма, вписанная руками, выражена сразу в Базовой валюте: минимальная
+ * единица — цент, цена известна без запроса и равна единице. Ключ агрегации
+ * общий на весь доллар — два ручных остатка в Снимке сложатся, а не разъедутся.
+ */
+const usdHolding: Asset = {
+  key: "usd",
+  symbol: "USD",
+  decimals: 2,
+  stable: true,
+  price: { kind: "fixed", priceUsd: 1 },
+};
 
 /**
  * Средства владельца в TON: нативный TON плюс jetton-Активы фиксированного
@@ -1084,15 +1179,15 @@ async function tonJettonAmount(
  * некавыченным числом JSON (ADR-0003), а «у владельца нет этого jetton'а»
  * (404) и «лимит исчерпан» (429) у него неотличимы по телу — только по статусу.
  *
- * Запросы идут по одному: один на нативный остаток и по одному на Актив.
- * Без ключа toncenter отдаёт 429 при частых обращениях, но, в отличие
- * от TronGrid, обслуживание не суспендирует — следующий запрос проходит.
- * Поэтому отдельный ритм запросов здесь не заводится: лимит разбирают общие
- * повторные попытки, а если и они не помогли, TON честно попадает в число
- * не ответивших Источников. Проверено живьём: 429 на втором Снимке подряд
- * со второй попытки разошёлся.
+ * Запросов РОВНО ДВА независимо от числа Адресов и числа Активов: toncenter
+ * принимает повторяющиеся address, owner_address и jetton_address. Так было
+ * не всегда — сперва запрос шёл на каждый Актив каждого Адреса, и добавление
+ * двух жетонов утроило их число, после чего бесплатный лимит стал выбивать
+ * Источник целиком. Ключ (VITE_TONCENTER_API_KEY) поднимает лимит с одного
+ * запроса в секунду до десяти, но пакетное чтение нужно и с ключом: оно
+ * снимает зависимость числа запросов от размера Портфеля.
  *
- * Источник один на Сеть и читает все её Адреса по очереди: недоступность
+ * Источник один на Сеть и читает все её Адреса сразу: недоступность
  * toncenter остаётся одной записью в Полноте, а не превращается в запись
  * на Адрес.
  */
@@ -1102,19 +1197,36 @@ function tonSource(addresses: WatchedAddress[], tokens: TokenAsset[]): Source {
     title: "TON",
     kind: "onchain",
     read: async (context): Promise<Reading[]> => {
+      // Опечатка отсекается до запроса: на неразбираемый Адрес toncenter
+      // отвечает 422. Сырая форма нужна для обращения к узлу, а в Холдинг
+      // едет запись владельца: в разрезе по Адресу он должен узнать ту же
+      // строку, что вписал сам и видит в своём кошельке. Повторы одного
+      // Адреса разными записями отсеяны раньше, в listSources.
+      const raws = addresses.map((entry) => ({
+        entry,
+        raw: tonRawAddress(entry.address, "Адрес в TON"),
+      }));
+
+      const natives = await tonNativeAmounts(
+        raws.map(({ raw }) => raw),
+        context,
+      );
+      // Выдержка между двумя запросами: без ключа toncenter отдаёт ровно один
+      // запрос в секунду, и второй запрос вплотную к первому получает 429.
+      if (tokens.length > 0) {
+        await context.sleep(TON_MIN_INTERVAL_MS);
+      }
+      const jettons = await tonJettonAmounts(
+        raws.map(({ raw }) => raw),
+        tokens,
+        context,
+      );
+
       const readings: Reading[] = [];
-
-      for (const entry of addresses) {
-        // Опечатка отсекается до запроса: на неразбираемый Адрес toncenter
-        // отвечает 422. Сырая форма нужна для обращения к узлу, а в Холдинг
-        // едет запись владельца: в разрезе по Адресу он должен узнать ту же
-        // строку, что вписал в конфигурацию и видит в своём кошельке.
-        // Повторы одного Адреса разными записями отсеяны раньше, в listSources.
-        const raw = tonRawAddress(entry.address, "Адрес в TON");
-
-        const nativeAmount = await tonNativeAmount(raw, context);
+      for (const { entry, raw } of raws) {
         // Актив с нулевым остатком в Снимок не попадает. Пустой Адрес — это
         // успех с нулём Холдингов, а не недоступный Источник.
+        const nativeAmount = natives.get(raw) ?? 0n;
         if (nativeAmount > 0n) {
           readings.push({
             asset: ton,
@@ -1125,7 +1237,8 @@ function tonSource(addresses: WatchedAddress[], tokens: TokenAsset[]): Source {
         }
 
         for (const token of tokens) {
-          const amount = await tonJettonAmount(raw, token, context);
+          const master = tonRawAddress(token.contract, `Адрес jetton-мастера Актива ${token.symbol}`);
+          const amount = jettons.get(tonPairKey(raw, master)) ?? 0n;
           if (amount > 0n) {
             readings.push({ asset: token, amount, address: entry.address, wallet: entry.wallet });
           }
@@ -1137,25 +1250,6 @@ function tonSource(addresses: WatchedAddress[], tokens: TokenAsset[]): Source {
   };
 }
 
-/**
- * Сумма, вписанная руками, выражена сразу в Базовой валюте: минимальная
- * единица — цент, цена известна без запроса и равна единице. Ключ агрегации
- * общий на весь доллар — два ручных остатка в Снимке сложатся, а не разъедутся.
- */
-const usdHolding: Asset = {
-  key: "usd",
-  symbol: "USD",
-  decimals: 2,
-  stable: true,
-  price: { kind: "fixed", priceUsd: 1 },
-};
-
-/**
- * Bybit читается ручным вводом: приватные эндпоинты требуют HMAC-подписи
- * секретом, а подпись в браузере означает секрет в браузере (ADR-0001).
- * Поэтому Источник не обращается к transport ни разу — он только переносит
- * вписанное владельцем значение в Снимок. Ключи Bybit нигде не хранятся.
- */
 function bybitSource(holdingUsd: number): Source {
   return {
     id: "bybit",

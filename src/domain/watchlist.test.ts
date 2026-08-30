@@ -8,6 +8,7 @@ import {
   decodeWatchlist,
   encodeWatchlist,
   guessFamily,
+  mergeWatchlists,
   relabel,
   removeAddress,
   setWallet,
@@ -450,5 +451,39 @@ describe("guessFamily", () => {
   it("молчит там, где догадываться не о чем", () => {
     expect(guessFamily("")).toBeUndefined();
     expect(guessFamily("совсем не адрес")).toBeUndefined();
+  });
+});
+
+describe("mergeWatchlists", () => {
+  const copy = listOf([
+    { family: "evm", address: VITALIK, wallet: "основной" },
+    { family: "bitcoin", address: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4" },
+  ]);
+
+  it("доклеивает копию к текущему Списку, а не заменяет его", () => {
+    // Копия обычно старше: замена стёрла бы Адреса, заведённые после неё.
+    const current = listOf([{ family: "tron", address: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t" }]);
+    const merged = mergeWatchlists(current, copy);
+
+    expect(merged.list.entries.map((entry) => entry.family)).toEqual(["tron", "evm", "bitcoin"]);
+    expect(merged.added).toBe(2);
+    expect(merged.known).toBe(0);
+  });
+
+  it("не удваивает Адрес, который уже есть, — даже записанный иначе", () => {
+    const current = listOf([{ family: "evm", address: VITALIK.toLowerCase() }]);
+    const merged = mergeWatchlists(current, copy);
+
+    expect(merged.list.entries).toHaveLength(2);
+    expect(merged.added).toBe(1);
+    expect(merged.known).toBe(1);
+  });
+
+  it("не роняет всю копию из-за одной нечитаемой записи", () => {
+    const broken = listOf([{ family: "evm", address: "0xмусор" }, ...copy.entries]);
+    const merged = mergeWatchlists(EMPTY_WATCHLIST, broken);
+
+    expect(merged.added).toBe(2);
+    expect(merged.known).toBe(1);
   });
 });

@@ -385,6 +385,38 @@ export function setPerpDex(
   return { ...list, perpDexes: { ...list.perpDexes, [dex]: enabled } };
 }
 
+/**
+ * Доклеивает к Списку записи из другого Списка — восстановление из копии.
+ *
+ * Именно доклеивает, а не заменяет: копия обычно старше того, что в браузере,
+ * и замена стёрла бы Адреса, заведённые после её снятия. Повторы отсеиваются
+ * той же тождественностью, что и при заведении руками, поэтому склейка копии
+ * с текущим Списком не может удвоить деньги.
+ *
+ * Возвращает, сколько записей прибавилось и сколько уже было: молча
+ * проглотить половину копии нельзя — владелец должен знать, что приехало.
+ */
+export function mergeWatchlists(
+  into: Watchlist,
+  from: Watchlist,
+): { list: Watchlist; added: number; known: number } {
+  let list = into;
+  let added = 0;
+  let known = 0;
+
+  for (const entry of from.entries) {
+    const result = addAddress(list, entry);
+    if (result.ok) {
+      list = result.list;
+      added += 1;
+    } else {
+      known += 1;
+    }
+  }
+
+  return { list, added, known };
+}
+
 // ─────────── Список и конфигурация ───────────
 
 function watchedOf(list: Watchlist, family: Family): WatchedAddress[] {

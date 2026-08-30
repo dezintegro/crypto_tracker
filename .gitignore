@@ -3,6 +3,9 @@ dist/
 *.tsbuildinfo
 .env
 .env.*
+# Пример с именами переменных — часть репозитория: без него из свежего
+# клона не видно, какие ключи вообще бывают.
+!.env.example
 config.local.ts
 src/config.local.ts
 .DS_Store

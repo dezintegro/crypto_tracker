@@ -7,6 +7,9 @@ import {
   checkAddress,
   detectFamilies,
   guessFamily,
+  encodeWatchlist,
+  decodeWatchlist,
+  mergeWatchlists,
   removeAddress,
   setPerp,
   setPerpDex,
@@ -24,19 +27,18 @@ import type { Family, WatchedEntry, Watchlist } from "./domain/watchlist";
  */
 export function AddressesPage({
   list,
-  seeded,
+  previous,
   dropped,
   canPersist,
   onChange,
-  onReseed,
   onBack,
 }: {
   list: Watchlist;
-  seeded: boolean;
+  /** Список до последней правки: чтобы неверное движение можно было отменить. */
+  previous: Watchlist | undefined;
   dropped: string[];
   canPersist: boolean;
   onChange: (list: Watchlist) => void;
-  onReseed: () => void;
   onBack: () => void;
 }) {
   return (
@@ -67,18 +69,26 @@ export function AddressesPage({
           </p>
         )}
 
+        {/* Единственная копия Списка живёт в этом браузере: очистка данных
+            сайта или другое устройство — и его нет. Молчать об этом нельзя. */}
         <p className="note">
-          {seeded
-            ? "Список взят из файла конфигурации. После первой правки его хозяином станет браузер."
-            : "Список ведётся в браузере этого устройства. Файл конфигурации на него больше не влияет."}{" "}
-          Сети, узлы и состав Активов остаются в файле.{" "}
-          <button type="button" className="link" onClick={onReseed}>
-            Пересобрать из файла
-          </button>
+          Список хранится в этом браузере и больше нигде. Очистка данных сайта
+          сотрёт его, а на другом устройстве его не будет. Снимите копию —
+          она же переносит Список между браузерами.
+          {previous !== undefined && (
+            <>
+              {" "}
+              <button type="button" className="link" onClick={() => onChange(previous)}>
+                Отменить последнюю правку ({previous.entries.length} Адресов)
+              </button>
+            </>
+          )}
         </p>
       </div>
 
       <AddForm list={list} onChange={onChange} />
+
+      <Backup list={list} onChange={onChange} />
 
       <section className="panel wide">
         <h2>Перп-дексы</h2>
@@ -180,6 +190,91 @@ function AddForm({ list, onChange }: { list: Watchlist; onChange: (list: Watchli
         <p className="hint">Запись похожа на {FAMILY_TITLES[detected[0]!]} — семейство выбрано</p>
       )}
     </form>
+  );
+}
+
+/**
+ * Копия Списка наружу и обратно. Нужна потому, что Список живёт в одном
+ * браузере: очистка данных сайта, другое устройство, чужая ошибка — и его
+ * нет, а восстанавливать Адреса по памяти нечем.
+ *
+ * Копия — обычный текст, который владелец кладёт куда захочет. Файла
+ * приложение не скачивает: текст, лежащий в заметке или в пароль-менеджере,
+ * переживёт больше, чем файл в папке «Загрузки».
+ */
+function Backup({ list, onChange }: { list: Watchlist; onChange: (list: Watchlist) => void }) {
+  const [shown, setShown] = useState(false);
+  const [draft, setDraft] = useState("");
+  const [report, setReport] = useState<string | undefined>(undefined);
+  const [failed, setFailed] = useState(false);
+
+  const restore = (): void => {
+    const decoded = decodeWatchlist(draft.trim());
+    if (decoded === undefined) {
+      setFailed(true);
+      setReport("Это не копия Списка: текст не разбирается.");
+      return;
+    }
+    // Копия доклеивается, а не заменяет: она обычно старше того, что
+    // в браузере, и замена стёрла бы заведённое после её снятия.
+    const merged = mergeWatchlists(list, decoded.list);
+    onChange(merged.list);
+    setDraft("");
+    setFailed(false);
+    setReport(
+      merged.added === 0
+        ? "Всё из копии уже в Списке — ничего не прибавилось."
+        : `Прибавилось Адресов: ${merged.added}. Уже было: ${merged.known}.`,
+    );
+  };
+
+  return (
+    <section className="panel wide">
+      <h2>Копия Списка</h2>
+      <p className="hint">Единственная защита от очистки данных сайта</p>
+
+      <div className="add-row">
+        <button type="button" onClick={() => setShown(!shown)}>
+          {shown ? "Скрыть копию" : "Снять копию"}
+        </button>
+        <button
+          type="button"
+          onClick={() => void navigator.clipboard?.writeText(encodeWatchlist(list))}
+        >
+          Скопировать в буфер
+        </button>
+      </div>
+
+      {shown && (
+        <textarea className="backup" readOnly rows={4} value={encodeWatchlist(list)} />
+      )}
+
+      <div className="add-row">
+        <label className="field grow">
+          <span>Восстановить из копии — вставьте сюда</span>
+          <textarea
+            className="backup"
+            rows={3}
+            value={draft}
+            onChange={(event) => {
+              setDraft(event.target.value);
+              setReport(undefined);
+              setFailed(false);
+            }}
+            placeholder={'{"entries":[…],"perpDexes":{…}}'}
+          />
+        </label>
+        <button type="button" onClick={restore} disabled={draft.trim() === ""}>
+          Восстановить
+        </button>
+      </div>
+
+      {report !== undefined && (
+        <p className={failed ? "alert" : "hint"} role={failed ? "alert" : undefined}>
+          {report}
+        </p>
+      )}
+    </section>
   );
 }
 

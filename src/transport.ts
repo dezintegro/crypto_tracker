@@ -12,11 +12,24 @@ import type { Transport } from "./domain/types";
 const COINGECKO_HOST = "api.coingecko.com";
 const coingeckoKey = import.meta.env.VITE_COINGECKO_API_KEY;
 
+/**
+ * Ключ toncenter поднимает лимит с одного запроса в секунду до десяти.
+ * Без него TON читается, но при нескольких Адресах упирается в 429 и честно
+ * попадает в число не ответивших Источников.
+ *
+ * Как и ключ CoinGecko, дописывается ТОЛЬКО к своему хосту.
+ */
+const TONCENTER_HOST = "toncenter.com";
+const toncenterKey = import.meta.env.VITE_TONCENTER_API_KEY;
+
 /** Боевой transport: единственное место в приложении, где происходит запрос в сеть. */
 export const httpTransport: Transport = async (url, init) => {
   const headers = { ...init?.headers };
   if (url.includes(COINGECKO_HOST) && coingeckoKey) {
     headers["x-cg-demo-api-key"] = coingeckoKey;
+  }
+  if (url.includes(TONCENTER_HOST) && toncenterKey) {
+    headers["X-Api-Key"] = toncenterKey;
   }
 
   const response = await fetch(url, { ...init, headers });

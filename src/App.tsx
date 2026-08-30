@@ -15,7 +15,7 @@ import { applyWatchlist, relabel } from "./domain/watchlist";
 import type { Watchlist } from "./domain/watchlist";
 import { config, isUsingExampleConfig, referenceOverrides } from "./config";
 import { AddressesPage } from "./AddressesPage";
-import { forgetWatchlist, loadWatchlist, saveWatchlist } from "./watchlistStore";
+import { loadPreviousWatchlist, loadWatchlist, saveWatchlist } from "./watchlistStore";
 import { httpTransport } from "./transport";
 import { formatAmount, formatMoment, formatShare, formatUsd } from "./format";
 import { toDecimalNumber } from "./domain/decimal";
@@ -67,6 +67,9 @@ export function App() {
 
   const [stored, setStored] = useState(() => loadWatchlist(config));
   const [canPersist, setCanPersist] = useState(true);
+  // Список до последней правки: неверное движение отменяется, а не
+  // восстанавливается по памяти.
+  const [previous, setPrevious] = useState<Watchlist | undefined>(() => loadPreviousWatchlist());
 
   const effectiveConfig = useMemo(() => applyWatchlist(config, stored.list), [stored.list]);
   // Читалка берёт конфигурацию из ссылки: пересобирать refresh на каждую
@@ -108,13 +111,11 @@ export function App() {
   }, [refresh, key]);
 
   const changeWatchlist = useCallback((list: Watchlist) => {
-    setStored((previous) => ({ ...previous, list, seeded: false }));
+    setStored((was) => {
+      setPrevious(was.list);
+      return { ...was, list, seeded: false };
+    });
     setCanPersist(saveWatchlist(list));
-  }, []);
-
-  const reseed = useCallback(() => {
-    forgetWatchlist();
-    setStored(loadWatchlist(config));
   }, []);
 
   // Ярлыки Кошельков берутся из Списка, а не из Снимка: переименование
@@ -145,11 +146,10 @@ export function App() {
     return (
       <AddressesPage
         list={stored.list}
-        seeded={stored.seeded}
+        previous={previous}
         dropped={stored.dropped}
         canPersist={canPersist}
         onChange={changeWatchlist}
-        onReseed={reseed}
         onBack={() => {
           window.location.hash = "#/";
         }}

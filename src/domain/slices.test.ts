@@ -728,3 +728,55 @@ describe("byAsset: тождественность Актива", () => {
     expect(rows.map((row) => row.symbol)).toEqual(["USDC", "USDC.e"]);
   });
 });
+
+describe("долларовый Актив без привязки к доллару", () => {
+  /** sUSDe: законно дороже доллара — это накопленная доходность, а не отвязка. */
+  const susde: Asset = {
+    key: "ethereum:0x9d39a5de30e57443bff2a8307a4256c8797a3497",
+    symbol: "sUSDe",
+    decimals: 18,
+    stable: true,
+    pegged: false,
+    price: { kind: "coin", id: "ethena-staked-usde" },
+  };
+
+  const holding = (asset: Asset, priceUsd: number, valueUsd: number): Holding => ({
+    sourceId: "ethereum",
+    sourceTitle: "Ethereum",
+    sourceKind: "onchain",
+    asset,
+    amount: 1_000_000_000_000_000_000n,
+    priceUsd,
+    valueUsd,
+  });
+
+  const snapshotOf = (holdings: Holding[]): Snapshot => ({
+    at: new Date("2026-08-30T10:00:00Z"),
+    holdings,
+    totalValueUsd: holdings.reduce((sum, one) => sum + (one.valueUsd ?? 0), 0),
+    unavailableSources: [],
+    unpricedAssets: [],
+  });
+
+  it("входит в стабильную долю целиком", () => {
+    const slice = byStability(snapshotOf([holding(susde, 1.25, 1.25)]));
+    expect(slice.rows.find((row) => row.group === "stable")?.valueUsd).toBe(1.25);
+  });
+
+  it("не поднимает тревогу об отвязке, как бы далеко от доллара ни стоил", () => {
+    // Тревога, которая звучит всегда, не значит ничего.
+    expect(byStability(snapshotOf([holding(susde, 1.25, 1.25)])).depegged).toEqual([]);
+  });
+
+  it("не отменяет проверку для настоящего стабильного Актива рядом", () => {
+    const usdc: Asset = {
+      key: "ethereum:0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+      symbol: "USDC",
+      decimals: 6,
+      stable: true,
+      price: { kind: "coin", id: "usd-coin" },
+    };
+    const slice = byStability(snapshotOf([holding(susde, 1.25, 1.25), holding(usdc, 0.87, 0.87)]));
+    expect(slice.depegged.map((depeg) => depeg.symbol)).toEqual(["USDC"]);
+  });
+});

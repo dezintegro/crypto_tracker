@@ -113,6 +113,45 @@ describe("USDe", () => {
   });
 });
 
+describe("sUSDe", () => {
+  const susde = (tokens: TokenAsset[]): TokenAsset[] =>
+    tokens.filter((token) => token.symbol === "sUSDe");
+
+  it("объявлен там, где проверен, и не объявлен на Polygon", () => {
+    for (const id of ["ethereum", "arbitrum", "base", "bsc", "optimism"]) {
+      expect(susde(tokensOf(id))).toHaveLength(1);
+    }
+    expect(susde(tokensOf("polygon"))).toEqual([]);
+    expect(susde(solanaTokens)).toHaveLength(1);
+    expect(susde(tonTokens)).toHaveLength(1);
+  });
+
+  it("объявлен долларовым, но НЕ привязанным к доллару", () => {
+    // Он законно стоит дороже доллара и дорожает дальше: это накопленная
+    // доходность, а не отвязка. В стабильную долю он входит, а на отвязку
+    // не проверяется — иначе тревога звучала бы всегда.
+    const all = [...networks.flatMap((network) => network.tokens), ...solanaTokens, ...tonTokens];
+    for (const token of susde(all)) {
+      expect(token.stable).toBe(true);
+      expect(token.pegged).toBe(false);
+      expect(token.price).toEqual({ kind: "coin", id: "ethena-staked-usde" });
+    }
+  });
+
+  it("отличается от USDe контрактом, ценой и числом знаков по семействам", () => {
+    // Один и тот же symbol у разных Активов — обычное дело; здесь разные
+    // и Активы, и цены, поэтому идентификаторы обязаны различаться.
+    const usdeEth = tokensOf("ethereum").find((token) => token.symbol === "USDe");
+    const susdeEth = susde(tokensOf("ethereum"))[0];
+    expect(susdeEth?.contract).not.toBe(usdeEth?.contract);
+    expect(susdeEth?.price).not.toEqual(usdeEth?.price);
+
+    expect(susde(tokensOf("ethereum"))[0]?.decimals).toBe(18);
+    expect(susde(solanaTokens)[0]?.decimals).toBe(9);
+    expect(susde(tonTokens)[0]?.decimals).toBe(6);
+  });
+});
+
 describe("обёрнутые нативные монеты", () => {
   const wrappedOf = (id: string): TokenAsset[] =>
     tokensOf(id).filter((token) => /^W/.test(token.symbol));

@@ -74,6 +74,32 @@ function wrapped(
 }
 
 /**
+ * Долларовый Актив, который доллару не равен и не должен быть равен: sUSDe
+ * дорожает по мере накопления доходности и стоит сегодня около 1,25 доллара.
+ *
+ * В стабильную долю он входит — это долларовые средства владельца, — но
+ * на отвязку не проверяется: тревога об отвязке звучала бы на нём всегда
+ * и обесценила бы саму тревогу (см. Asset.pegged).
+ */
+function yielding(
+  platform: string,
+  contract: string,
+  symbol: string,
+  decimals: number,
+  coin: string,
+): TokenAsset {
+  return {
+    key: `${platform}:${contract.toLowerCase()}`,
+    symbol,
+    decimals,
+    stable: true,
+    pegged: false,
+    price: { kind: "coin", id: coin },
+    contract,
+  };
+}
+
+/**
  * USDe — синтетический доллар Ethena. Один и тот же Актив на всех Сетях,
  * поэтому идентификатор цены у него ОДИН — ethena-usde, — в отличие от USDT
  * и USDC, у которых на каждой Сети своя мостовая эмиссия со своей котировкой.
@@ -92,6 +118,14 @@ function wrapped(
  */
 const USDE = "0x5d3a1Ff2b6BAb83b63cd9AD0787074081a52ef34";
 
+/**
+ * sUSDe — тот же USDe, внесённый в стейкинг Ethena. Отдельный Актив
+ * со своим контрактом, своим идентификатором цены (ethena-staked-usde)
+ * и своей ценой: он дороже доллара и дорожает дальше. Адрес на Ethereum
+ * свой, на остальных Сетях — общий, как и у USDe. На Polygon его нет.
+ */
+const SUSDE = "0x211Cc4DD073734dA055fbF44a2b4667d5E5fE5d2";
+
 const ethereum: NetworkConfig = {
   id: "ethereum",
   title: "Ethereum",
@@ -107,6 +141,7 @@ const ethereum: NetworkConfig = {
     usd("ethereum", "0xdAC17F958D2ee523a2206206994597C13D831ec7", "USDT", 6, "tether"),
     usd("ethereum", "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", "USDC", 6, "usd-coin"),
     usd("ethereum", "0x4c9EDD5852cd905f086C759E8383e09bff1E68B3", "USDe", 18, "ethena-usde"),
+    yielding("ethereum", "0x9D39A5DE30e57443BfF2A8307A4256c8797A3497", "sUSDe", 18, "ethena-staked-usde"),
     wrapped("ethereum", "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", "WETH", "weth"),
   ],
 };
@@ -128,6 +163,7 @@ const arbitrum: NetworkConfig = {
     usd("arbitrum-one", "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", "USDC", 6, "usd-coin"),
     usd("arbitrum-one", "0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC8", "USDC.e", 6, "usd-coin-ethereum-bridged"),
     usd("arbitrum-one", USDE, "USDe", 18, "ethena-usde"),
+    yielding("arbitrum-one", SUSDE, "sUSDe", 18, "ethena-staked-usde"),
     wrapped("arbitrum-one", "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1", "WETH", "arbitrum-bridged-weth-arbitrum-one"),
   ],
 };
@@ -148,6 +184,7 @@ const base: NetworkConfig = {
     usd("base", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "USDC", 6, "usd-coin"),
     usd("base", "0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA", "USDbC", 6, "bridged-usd-coin-base"),
     usd("base", USDE, "USDe", 18, "ethena-usde"),
+    yielding("base", SUSDE, "sUSDe", 18, "ethena-staked-usde"),
     wrapped("base", "0x4200000000000000000000000000000000000006", "WETH", "l2-standard-bridged-weth-base"),
   ],
 };
@@ -168,6 +205,7 @@ const bsc: NetworkConfig = {
     usd("binance-smart-chain", "0x55d398326f99059fF775485246999027B3197955", "USDT", 18, "binance-bridged-usdt-bnb-smart-chain"),
     usd("binance-smart-chain", "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", "USDC", 18, "binance-bridged-usdc-bnb-smart-chain"),
     usd("binance-smart-chain", USDE, "USDe", 18, "ethena-usde"),
+    yielding("binance-smart-chain", SUSDE, "sUSDe", 18, "ethena-staked-usde"),
     wrapped("binance-smart-chain", "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c", "WBNB", "wbnb"),
     // Здесь WETH — не обёртка нативной монеты, а мостовой эфир на BSC:
     // на чейне у него symbol "ETH" и name "Ethereum Token". Подписываем
@@ -218,6 +256,7 @@ const optimism: NetworkConfig = {
     // Нативный и мостовой USDC на Optimism неотличимы по symbol и name на чейне.
     usd("optimistic-ethereum", "0x7F5c764cBc14f9669B88837ca1490cCa17c31607", "USDC.e", 6, "bridged-usd-coin-optimism"),
     usd("optimistic-ethereum", USDE, "USDe", 18, "ethena-usde"),
+    yielding("optimistic-ethereum", SUSDE, "sUSDe", 18, "ethena-staked-usde"),
     wrapped("optimistic-ethereum", "0x4200000000000000000000000000000000000006", "WETH", "l2-standard-bridged-weth-optimism"),
   ],
 };
@@ -309,6 +348,18 @@ export const solanaTokens: SolanaTokenAsset[] = [
     standard: "spl-token",
   },
   {
+    // Тот же USDe, внесённый в стейкинг: программа-владелец mint —
+    // классический spl-token, знаков девять. Проверено getAccountInfo.
+    key: "solana:Eh6XEPhSwoLv5wFApukmnaVSHQ6sAnoD9BmgmwQoN2sN",
+    symbol: "sUSDe",
+    decimals: 9,
+    stable: true,
+    pegged: false,
+    price: { kind: "coin", id: "ethena-staked-usde" },
+    contract: "Eh6XEPhSwoLv5wFApukmnaVSHQ6sAnoD9BmgmwQoN2sN",
+    standard: "spl-token",
+  },
+  {
     // Обёрнутый SOL. Программа-владелец mint — классический spl-token,
     // знаков девять, как у самого SOL: проверено getAccountInfo.
     // Цена берётся по СВОЕМУ идентификатору wrapped-solana, а не по solana:
@@ -354,6 +405,18 @@ export const tonTokens: TokenAsset[] = [
     stable: true,
     price: { kind: "coin", id: "tether" },
     contract: "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs",
+  },
+  {
+    // На TON этот жетон называется tsUSDe — так его подписывает LayerZero
+    // в метаданных мастера. Символ оставлен общий, sUSDe: это тот же Актив,
+    // и цена у него та же. Шесть знаков подтверждены jetton_content.decimals.
+    key: "ton:0:d0e545323c7acb7102653c073377f7e3c67f122eb94d430a250739f109d4a57d",
+    symbol: "sUSDe",
+    decimals: 6,
+    stable: true,
+    pegged: false,
+    price: { kind: "coin", id: "ethena-staked-usde" },
+    contract: "EQDQ5UUyPHrLcQJlPAczd_fjxn8SLrlNQwolBznxCdSlfQwr",
   },
   {
     // Шесть знаков подтверждены jetton_content.decimals у самого мастера;
