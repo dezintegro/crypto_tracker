@@ -158,6 +158,13 @@ function byPlaceValueDesc(a: AssetPlace, b: AssetPlace): number {
  *
  * Symbol для этого не годится: у восьми разных Активов конфигурации
  * symbol одинаковый — «USDT».
+ *
+ * Отождествляет только КОТИРОВКА, а не цена. Число — не котировка: доллар
+ * обеспечения перп-счёта и USDC на Lighter оба стоят единицу, но это разные
+ * Активы, и сведённая строка называлась бы символом того, кто прочитался
+ * последним, утверждая «233 USDC» там, где двести из них — вовсе не USDC.
+ * Поэтому Актив с ценой-числом отождествляется собственным ключом, который
+ * уже несёт в себе Источник.
  */
 function assetIdentity(asset: Asset): string {
   switch (asset.price.kind) {
@@ -165,10 +172,10 @@ function assetIdentity(asset: Asset): string {
       return `coin:${asset.price.id}`;
     case "contract":
       return `contract:${asset.price.platform}:${asset.price.contract.toLowerCase()}`;
-    case "fixed":
-      return `fixed:${asset.price.priceUsd}`;
     default:
-      // Актив без известной котировки не с чем отождествлять — остаётся собой.
+      // Актив с ценой-числом и Актив без цены отождествлять не с чем:
+      // каждый остаётся собой. Общий доллар ручного ввода сводится по ключу
+      // «usd», один на все такие остатки, — это по-прежнему одна строка.
       return `asset:${asset.key}`;
   }
 }

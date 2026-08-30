@@ -717,6 +717,31 @@ describe("byAsset: тождественность Актива", () => {
     expect(rows.map((row) => row.valueUsd)).toEqual([1000, 600]);
   });
 
+  it("не сводит Активы, у которых совпала лишь цена", () => {
+    // Обеспечение перп-счёта выражено в долларах, а остаток на Lighter —
+    // в USDC, и котировку Lighter отдаёт числом. Обе цены равны единице,
+    // но это РАЗНЫЕ Активы: сведённая строка называлась бы символом того,
+    // кто прочитался последним, и утверждала бы 233 USDC там, где 200 из них
+    // — вовсе не USDC.
+    const lighterUsdc: Asset = {
+      key: "lighter:USDC",
+      symbol: "USDC",
+      decimals: 6,
+      stable: true,
+      price: { kind: "fixed", priceUsd: 1 },
+    };
+
+    const rows = byAsset(
+      snapshotOf([
+        holding(usd, "hyperliquid", 20_000n, 200),
+        holding(lighterUsdc, "lighter", 33_000_000n, 33),
+      ]),
+    ).rows;
+
+    expect(rows.map((row) => row.symbol)).toEqual(["USD", "USDC"]);
+    expect(rows.map((row) => row.valueUsd)).toEqual([200, 33]);
+  });
+
   it("не сводит нативный и мостовой USDC, которые владелец развёл в конфигурации", () => {
     const rows = byAsset(
       snapshotOf([
