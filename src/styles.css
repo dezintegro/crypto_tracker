@@ -421,6 +421,17 @@ th.num {
   color: var(--ink);
 }
 
+/* Подытог формы Базового актива: у каждой формы своя котировка, и её
+   отдельная строка — то место, где видна просадка мостовой эмиссии. */
+.places tr.form td {
+  color: var(--ink);
+  padding-top: 10px;
+}
+
+.places tr.form:first-child td {
+  padding-top: 4px;
+}
+
 .empty {
   color: var(--ink-dim);
   padding: 14px 0;

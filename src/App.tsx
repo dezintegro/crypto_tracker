@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { buildSnapshot, createPriceCache } from "./domain/buildSnapshot";
 import { byAddress, byAsset, bySource, bySourceKind, byStability } from "./domain/slices";
 import type {
@@ -390,7 +390,17 @@ function Places({ places }: { places: AssetPlace[] }) {
   return (
     <table className="places">
       <tbody>
-        {places.map((place) => (
+        <PlaceRows places={places} />
+      </tbody>
+    </table>
+  );
+}
+
+/** Те же строки без обёртки: разрез по Активу вставляет между ними формы. */
+function PlaceRows({ places }: { places: AssetPlace[] }) {
+  return (
+    <>
+      {places.map((place) => (
           // Ключ несёт и Адрес: один Актив одной Сети лежит на нескольких
           // Адресах владельца, и без Адреса строки были бы неразличимы.
           <tr key={`${place.sourceId}:${place.assetKey}:${place.address ?? ""}`}>
@@ -407,8 +417,7 @@ function Places({ places }: { places: AssetPlace[] }) {
             </td>
           </tr>
         ))}
-      </tbody>
-    </table>
+    </>
   );
 }
 
@@ -505,14 +514,19 @@ function placesAmount(places: AssetPlace[], symbol: string): string {
 }
 
 /**
- * Разрез 4: один Актив из нескольких Источников — одной строкой. Складывается
- * стоимость: она в Базовой валюте и общая. Количества показываются по местам,
- * каждое со своим числом знаков (подробности — в slices.ts).
+ * Разрез 4: Базовый актив — одной строкой. Складывается стоимость, а вместе
+ * с ней и количество: Базовый актив объявлен так, что одна единица любой
+ * его формы равна одной его единице (см. Asset.base). Поэтому 11,9 SOL
+ * плюс 7,66 WSOL — это ровно 19,56 SOL.
+ *
+ * Внутри строки формы не смешиваются: у каждой своя котировка, и просадка
+ * мостовой эмиссии видна отдельным подытогом. Одна форма — обычный случай,
+ * и лишнего уровня тогда не появляется.
  */
 function Assets({ slice }: { slice: Slice<AssetRow> }) {
-  // Один и тот же symbol может стоять у разных Активов: USDT на Ethereum —
-  // эмиссия Tether, а на BSC — расписка Binance-Peg со своей котировкой.
-  // Такие строки подписываются Источниками, иначе они неразличимы.
+  // Один и тот же symbol может стоять у разных строк: доллар обеспечения
+  // перп-счёта и USD ручного ввода. Такие строки подписываются Источниками,
+  // иначе они неразличимы.
   const seen = new Map<string, number>();
   for (const row of slice.rows) {
     seen.set(row.symbol, (seen.get(row.symbol) ?? 0) + 1);
@@ -541,7 +555,27 @@ function Assets({ slice }: { slice: Slice<AssetRow> }) {
             <span className="share">{formatShare(row.share)}</span>
           </summary>
 
-          <Places places={row.places} />
+          {row.forms.length === 1 ? (
+            <Places places={row.places} />
+          ) : (
+            <table className="places">
+              <tbody>
+                {row.forms.map((form) => (
+                  <Fragment key={form.identity}>
+                    <tr className="form">
+                      <td>
+                        <span className="symbol">{form.symbol}</span>
+                        <span className="where">{sourceTitles(form.places)}</span>
+                      </td>
+                      <td className="amount">{placesAmount(form.places, form.symbol)}</td>
+                      <td className="value">{formatUsd(form.valueUsd)}</td>
+                    </tr>
+                    <PlaceRows places={form.places} />
+                  </Fragment>
+                ))}
+              </tbody>
+            </table>
+          )}
         </details>
       ))}
     </div>

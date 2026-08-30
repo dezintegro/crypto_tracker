@@ -33,12 +33,14 @@ function usd(
   symbol: string,
   decimals: number,
   coin: string,
+  base: string,
 ): TokenAsset {
   return {
     key: `${platform}:${contract.toLowerCase()}`,
     symbol,
     decimals,
     stable: true,
+    base,
     price: { kind: "coin", id: coin },
     contract,
   };
@@ -60,6 +62,7 @@ function wrapped(
   contract: string,
   symbol: string,
   coin: string,
+  base: string,
 ): TokenAsset {
   return {
     key: `${platform}:${contract.toLowerCase()}`,
@@ -68,6 +71,7 @@ function wrapped(
     // контрактах. Это не «знаки Сети» и не догадка по аналогии.
     decimals: 18,
     stable: false,
+    base,
     price: { kind: "coin", id: coin },
     contract,
   };
@@ -135,14 +139,15 @@ const ethereum: NetworkConfig = {
     symbol: "ETH",
     decimals: 18,
     stable: false,
+    base: "ETH",
     price: { kind: "coin", id: "ethereum" },
   },
   tokens: [
-    usd("ethereum", "0xdAC17F958D2ee523a2206206994597C13D831ec7", "USDT", 6, "tether"),
-    usd("ethereum", "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", "USDC", 6, "usd-coin"),
-    usd("ethereum", "0x4c9EDD5852cd905f086C759E8383e09bff1E68B3", "USDe", 18, "ethena-usde"),
+    usd("ethereum", "0xdAC17F958D2ee523a2206206994597C13D831ec7", "USDT", 6, "tether", "USDT"),
+    usd("ethereum", "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", "USDC", 6, "usd-coin", "USDC"),
+    usd("ethereum", "0x4c9EDD5852cd905f086C759E8383e09bff1E68B3", "USDe", 18, "ethena-usde", "USDe"),
     yielding("ethereum", "0x9D39A5DE30e57443BfF2A8307A4256c8797A3497", "sUSDe", 18, "ethena-staked-usde"),
-    wrapped("ethereum", "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", "WETH", "weth"),
+    wrapped("ethereum", "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", "WETH", "weth", "ETH"),
   ],
 };
 
@@ -155,16 +160,17 @@ const arbitrum: NetworkConfig = {
     symbol: "ETH",
     decimals: 18,
     stable: false,
+    base: "ETH",
     price: { kind: "coin", id: "ethereum" },
   },
   tokens: [
     // На чейне символ у этого контракта сейчас USD₮0 — это и есть USDT на Arbitrum.
-    usd("arbitrum-one", "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", "USDT", 6, "usdt0"),
-    usd("arbitrum-one", "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", "USDC", 6, "usd-coin"),
-    usd("arbitrum-one", "0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC8", "USDC.e", 6, "usd-coin-ethereum-bridged"),
-    usd("arbitrum-one", USDE, "USDe", 18, "ethena-usde"),
+    usd("arbitrum-one", "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", "USDT", 6, "usdt0", "USDT"),
+    usd("arbitrum-one", "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", "USDC", 6, "usd-coin", "USDC"),
+    usd("arbitrum-one", "0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC8", "USDC.e", 6, "usd-coin-ethereum-bridged", "USDC"),
+    usd("arbitrum-one", USDE, "USDe", 18, "ethena-usde", "USDe"),
     yielding("arbitrum-one", SUSDE, "sUSDe", 18, "ethena-staked-usde"),
-    wrapped("arbitrum-one", "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1", "WETH", "arbitrum-bridged-weth-arbitrum-one"),
+    wrapped("arbitrum-one", "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1", "WETH", "arbitrum-bridged-weth-arbitrum-one", "ETH"),
   ],
 };
 
@@ -177,15 +183,16 @@ const base: NetworkConfig = {
     symbol: "ETH",
     decimals: 18,
     stable: false,
+    base: "ETH",
     price: { kind: "coin", id: "ethereum" },
   },
   tokens: [
-    usd("base", "0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2", "USDT", 6, "l2-standard-bridged-usdt-base"),
-    usd("base", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "USDC", 6, "usd-coin"),
-    usd("base", "0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA", "USDbC", 6, "bridged-usd-coin-base"),
-    usd("base", USDE, "USDe", 18, "ethena-usde"),
+    usd("base", "0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2", "USDT", 6, "l2-standard-bridged-usdt-base", "USDT"),
+    usd("base", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "USDC", 6, "usd-coin", "USDC"),
+    usd("base", "0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA", "USDbC", 6, "bridged-usd-coin-base", "USDC"),
+    usd("base", USDE, "USDe", 18, "ethena-usde", "USDe"),
     yielding("base", SUSDE, "sUSDe", 18, "ethena-staked-usde"),
-    wrapped("base", "0x4200000000000000000000000000000000000006", "WETH", "l2-standard-bridged-weth-base"),
+    wrapped("base", "0x4200000000000000000000000000000000000006", "WETH", "l2-standard-bridged-weth-base", "ETH"),
   ],
 };
 
@@ -198,19 +205,20 @@ const bsc: NetworkConfig = {
     symbol: "BNB",
     decimals: 18,
     stable: false,
+    base: "BNB",
     price: { kind: "coin", id: "binancecoin" },
   },
   // Внимание: на BSC у обоих Активов 18 знаков, а не 6, как в остальных Сетях.
   tokens: [
-    usd("binance-smart-chain", "0x55d398326f99059fF775485246999027B3197955", "USDT", 18, "binance-bridged-usdt-bnb-smart-chain"),
-    usd("binance-smart-chain", "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", "USDC", 18, "binance-bridged-usdc-bnb-smart-chain"),
-    usd("binance-smart-chain", USDE, "USDe", 18, "ethena-usde"),
+    usd("binance-smart-chain", "0x55d398326f99059fF775485246999027B3197955", "USDT", 18, "binance-bridged-usdt-bnb-smart-chain", "USDT"),
+    usd("binance-smart-chain", "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", "USDC", 18, "binance-bridged-usdc-bnb-smart-chain", "USDC"),
+    usd("binance-smart-chain", USDE, "USDe", 18, "ethena-usde", "USDe"),
     yielding("binance-smart-chain", SUSDE, "sUSDe", 18, "ethena-staked-usde"),
-    wrapped("binance-smart-chain", "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c", "WBNB", "wbnb"),
+    wrapped("binance-smart-chain", "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c", "WBNB", "wbnb", "BNB"),
     // Здесь WETH — не обёртка нативной монеты, а мостовой эфир на BSC:
     // на чейне у него symbol "ETH" и name "Ethereum Token". Подписываем
     // его WETH, чтобы не путать с нативным ETH других Сетей.
-    wrapped("binance-smart-chain", "0x2170Ed0880ac9A755fd29B2688956BD959F933F8", "WETH", "binance-peg-weth"),
+    wrapped("binance-smart-chain", "0x2170Ed0880ac9A755fd29B2688956BD959F933F8", "WETH", "binance-peg-weth", "ETH"),
   ],
 };
 
@@ -223,19 +231,20 @@ const polygon: NetworkConfig = {
     symbol: "POL",
     decimals: 18,
     stable: false,
+    base: "POL",
     // Именно POL, а не устаревший matic-network: у них разные котировки.
     price: { kind: "coin", id: "polygon-ecosystem-token" },
   },
   tokens: [
-    usd("polygon-pos", "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", "USDT", 6, "usdt0"),
-    usd("polygon-pos", "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", "USDC", 6, "usd-coin"),
-    usd("polygon-pos", "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174", "USDC.e", 6, "bridged-usdc-polygon-pos-bridge"),
+    usd("polygon-pos", "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", "USDT", 6, "usdt0", "USDT"),
+    usd("polygon-pos", "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", "USDC", 6, "usd-coin", "USDC"),
+    usd("polygon-pos", "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174", "USDC.e", 6, "bridged-usdc-polygon-pos-bridge", "USDC"),
     // Обёртка нативной монеты Polygon — это WPOL, а не WETH: на чейне
     // у контракта symbol "WPOL". Идентификатор цены при этом остался
     // историческим — wmatic.
-    wrapped("polygon-pos", "0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270", "WPOL", "wmatic"),
+    wrapped("polygon-pos", "0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270", "WPOL", "wmatic", "POL"),
     // А WETH на Polygon — мостовой эфир, отдельный Актив со своей котировкой.
-    wrapped("polygon-pos", "0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619", "WETH", "polygon-pos-bridged-weth-polygon-pos"),
+    wrapped("polygon-pos", "0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619", "WETH", "polygon-pos-bridged-weth-polygon-pos", "ETH"),
   ],
 };
 
@@ -248,16 +257,17 @@ const optimism: NetworkConfig = {
     symbol: "ETH",
     decimals: 18,
     stable: false,
+    base: "ETH",
     price: { kind: "coin", id: "ethereum" },
   },
   tokens: [
-    usd("optimistic-ethereum", "0x94b008aA00579c1307B0EF2c499aD98a8ce58e58", "USDT", 6, "bridged-usdt"),
-    usd("optimistic-ethereum", "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85", "USDC", 6, "usd-coin"),
+    usd("optimistic-ethereum", "0x94b008aA00579c1307B0EF2c499aD98a8ce58e58", "USDT", 6, "bridged-usdt", "USDT"),
+    usd("optimistic-ethereum", "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85", "USDC", 6, "usd-coin", "USDC"),
     // Нативный и мостовой USDC на Optimism неотличимы по symbol и name на чейне.
-    usd("optimistic-ethereum", "0x7F5c764cBc14f9669B88837ca1490cCa17c31607", "USDC.e", 6, "bridged-usd-coin-optimism"),
-    usd("optimistic-ethereum", USDE, "USDe", 18, "ethena-usde"),
+    usd("optimistic-ethereum", "0x7F5c764cBc14f9669B88837ca1490cCa17c31607", "USDC.e", 6, "bridged-usd-coin-optimism", "USDC"),
+    usd("optimistic-ethereum", USDE, "USDe", 18, "ethena-usde", "USDe"),
     yielding("optimistic-ethereum", SUSDE, "sUSDe", 18, "ethena-staked-usde"),
-    wrapped("optimistic-ethereum", "0x4200000000000000000000000000000000000006", "WETH", "l2-standard-bridged-weth-optimism"),
+    wrapped("optimistic-ethereum", "0x4200000000000000000000000000000000000006", "WETH", "l2-standard-bridged-weth-optimism", "ETH"),
   ],
 };
 
@@ -280,6 +290,7 @@ export const tronTokens: TokenAsset[] = [
     symbol: "USDT",
     decimals: 6,
     stable: true,
+    base: "USDT",
     price: { kind: "coin", id: "tether" },
     contract: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
   },
@@ -288,6 +299,7 @@ export const tronTokens: TokenAsset[] = [
     symbol: "USDC",
     decimals: 6,
     stable: true,
+    base: "USDC",
     price: { kind: "coin", id: "usd-coin" },
     contract: "TEkxiTehnzSmSe2XqrBj4w32RUN966rdz8",
   },
@@ -322,6 +334,7 @@ export const solanaTokens: SolanaTokenAsset[] = [
     symbol: "USDT",
     decimals: 6,
     stable: true,
+    base: "USDT",
     price: { kind: "coin", id: "tether" },
     contract: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
     standard: "spl-token",
@@ -331,6 +344,7 @@ export const solanaTokens: SolanaTokenAsset[] = [
     symbol: "USDC",
     decimals: 6,
     stable: true,
+    base: "USDC",
     price: { kind: "coin", id: "usd-coin" },
     contract: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
     standard: "spl-token",
@@ -343,6 +357,7 @@ export const solanaTokens: SolanaTokenAsset[] = [
     symbol: "USDe",
     decimals: 9,
     stable: true,
+    base: "USDe",
     price: { kind: "coin", id: "ethena-usde" },
     contract: "DEkqHyPN7GMRJ5cArtQFAWefqbZb33Hyf6s5iCwjEonT",
     standard: "spl-token",
@@ -368,6 +383,7 @@ export const solanaTokens: SolanaTokenAsset[] = [
     symbol: "WSOL",
     decimals: 9,
     stable: false,
+    base: "SOL",
     price: { kind: "coin", id: "wrapped-solana" },
     contract: "So11111111111111111111111111111111111111112",
     standard: "spl-token",
@@ -403,6 +419,7 @@ export const tonTokens: TokenAsset[] = [
     symbol: "USDT",
     decimals: 6,
     stable: true,
+    base: "USDT",
     price: { kind: "coin", id: "tether" },
     contract: "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs",
   },
@@ -425,6 +442,7 @@ export const tonTokens: TokenAsset[] = [
     symbol: "USDe",
     decimals: 6,
     stable: true,
+    base: "USDe",
     price: { kind: "coin", id: "ethena-usde" },
     contract: "EQAIb6KmdfdDR7CN1GBqVJuP25iCnLKCvBlJ07Evuu2dzP5f",
   },

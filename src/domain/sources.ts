@@ -195,6 +195,7 @@ const bitcoin: Asset = {
   symbol: "BTC",
   decimals: 8,
   stable: false,
+  base: "BTC",
   price: { kind: "coin", id: "bitcoin" },
 };
 
@@ -289,6 +290,7 @@ const trx: Asset = {
   symbol: "TRX",
   decimals: 6,
   stable: false,
+  base: "TRX",
   price: { kind: "coin", id: "tron" },
 };
 
@@ -611,6 +613,7 @@ const sol: Asset = {
   symbol: "SOL",
   decimals: 9,
   stable: false,
+  base: "SOL",
   price: { kind: "coin", id: "solana" },
 };
 
@@ -916,6 +919,7 @@ const ton: Asset = {
   symbol: "TON",
   decimals: 9,
   stable: false,
+  base: "TON",
   price: { kind: "coin", id: "the-open-network" },
 };
 
@@ -1318,6 +1322,30 @@ const HYPERLIQUID_COIN_IDS: Record<string, string> = {
   USOL: "unit-solana",
 };
 
+/**
+ * Базовые активы для Активов перп-дексов: одна единица записи слева равна
+ * одной единице записи справа (см. Asset.base). Нужна затем, чтобы USDC
+ * на Hyperliquid и Lighter встал в одну строку разреза с он-чейновым USDC,
+ * а USDT0 — с USDT: без объявления перп-дексная запись отвалилась бы
+ * в собственную строку, хотя это тот же номинал.
+ *
+ * Регистр значащий, как и в stableSymbols: Hyperliquid называет Ethena USDe
+ * символом USDE, и справа стоит именно справочный символ, а не входной.
+ *
+ * Таблица намеренно неполная. Актива, которого здесь нет, Базовый актив
+ * не получает и остаётся собственной строкой — ровно так, как было до
+ * появления группировки. Записать сюда UBTC, UETH и USOL можно будет только
+ * после живой сверки обеспечения Unit: догадка «U — значит один к одному»
+ * тихо сложила бы в одну строку разные деньги.
+ */
+const PERP_BASE_ASSETS: Record<string, string> = {
+  USDC: "USDC",
+  USDT: "USDT",
+  USDT0: "USDT",
+  USDE: "USDe",
+  USDH: "USDH",
+};
+
 /** Спотовый остаток, как его отдаёт Hyperliquid. */
 type HyperliquidBalance = { coin?: unknown; token?: unknown; total?: unknown };
 
@@ -1442,12 +1470,14 @@ function hyperliquidSource(addresses: WatchedAddress[], stableSymbols: string[])
           }
 
           const coinId = HYPERLIQUID_COIN_IDS[coin];
+          const base = PERP_BASE_ASSETS[coin];
           readings.push({
             asset: {
               key: `hyperliquid:${coin}`,
               symbol: coin,
               decimals,
               stable: isDeclaredStable(stableSymbols, coin),
+              ...(base === undefined ? {} : { base }),
               price: coinId === undefined ? { kind: "unknown" } : { kind: "coin", id: coinId },
             },
             // total приходит в человеческих единицах, а не в минимальных.
@@ -1645,6 +1675,7 @@ function lighterSource(addresses: WatchedAddress[], stableSymbols: string[]): So
             continue;
           }
           const detail = known.get(id)!;
+          const base = PERP_BASE_ASSETS[detail.symbol];
           readings.push({
             asset: {
               // Ключ несёт Источник: число знаков одного и того же Актива
@@ -1653,6 +1684,7 @@ function lighterSource(addresses: WatchedAddress[], stableSymbols: string[]): So
               symbol: detail.symbol,
               decimals: detail.decimals,
               stable: isDeclaredStable(stableSymbols, detail.symbol),
+              ...(base === undefined ? {} : { base }),
               price: detail.price,
             },
             amount,

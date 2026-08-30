@@ -12,6 +12,7 @@ const eth: Asset = {
   symbol: "ETH",
   decimals: 18,
   stable: false,
+  base: "ETH",
   price: { kind: "coin", id: "ethereum" },
 };
 
@@ -751,6 +752,148 @@ describe("byAsset: тождественность Актива", () => {
     ).rows;
 
     expect(rows.map((row) => row.symbol)).toEqual(["USDC", "USDC.e"]);
+  });
+});
+
+describe("byAsset: формы Базового актива", () => {
+  /** Нативная монета Solana: девять знаков. */
+  const sol: Asset = {
+    key: "coin:solana",
+    symbol: "SOL",
+    decimals: 9,
+    stable: false,
+    base: "SOL",
+    price: { kind: "coin", id: "solana" },
+  };
+
+  /** Обёртка: один WSOL — это один SOL, но котировка у неё СВОЯ. */
+  const wsol: Asset = {
+    key: "solana:So11111111111111111111111111111111111111112",
+    symbol: "WSOL",
+    decimals: 9,
+    stable: false,
+    base: "SOL",
+    price: { kind: "coin", id: "wrapped-solana" },
+  };
+
+  /** Мостовой эфир на Polygon: тоже расписка на один ETH, со своей котировкой. */
+  const polygonWeth: Asset = {
+    key: "polygon-pos:0x7ceb23fd6bc0add59e62ac25578270cff1b9f619",
+    symbol: "WETH",
+    decimals: 18,
+    stable: false,
+    base: "ETH",
+    price: { kind: "coin", id: "polygon-pos-bridged-weth-polygon-pos" },
+  };
+
+  /** sUSDe Базового актива НЕ имеет: один sUSDe — это 1,25 USDe. */
+  const susde: Asset = {
+    key: "ethereum:0x9d39a5de30e57443bff2a8307a4256c8797a3497",
+    symbol: "sUSDe",
+    decimals: 18,
+    stable: true,
+    pegged: false,
+    price: { kind: "coin", id: "ethena-staked-usde" },
+  };
+
+  const usde: Asset = {
+    key: "ethereum:0x5d3a1ff2b6bab83b63cd9ad0787074081a52ef34",
+    symbol: "USDe",
+    decimals: 18,
+    stable: true,
+    base: "USDe",
+    price: { kind: "coin", id: "ethena-usde" },
+  };
+
+  function holding(asset: Asset, sourceId: string, amount: bigint, valueUsd: number): Holding {
+    return {
+      sourceId,
+      sourceTitle: sourceId,
+      sourceKind: "onchain",
+      address,
+      asset,
+      amount,
+      priceUsd: 1,
+      valueUsd,
+    };
+  }
+
+  it("сводит обёртку с её монетой в одну строку", () => {
+    const rows = byAsset(
+      snapshotOf([
+        holding(sol, "solana", 11_899_602_000n, 1270),
+        holding(wsol, "solana", 7_659_957_000n, 818),
+      ]),
+    ).rows;
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.symbol).toBe("SOL");
+    expect(rows[0]!.valueUsd).toBe(2088);
+  });
+
+  it("оставляет каждой форме её собственную котировку", () => {
+    // Просадка мостовой эмиссии обязана быть видна: сложена стоимость,
+    // а котировки не смешиваются.
+    const rows = byAsset(
+      snapshotOf([
+        holding(sol, "solana", 1_000_000_000n, 200),
+        holding(wsol, "solana", 1_000_000_000n, 150),
+      ]),
+    ).rows;
+
+    expect(rows[0]!.forms.map((form) => [form.symbol, form.valueUsd])).toEqual([
+      ["SOL", 200],
+      ["WSOL", 150],
+    ]);
+  });
+
+  it("складывает количество форм: одна единица формы равна одной единице Базового актива", () => {
+    const rows = byAsset(
+      snapshotOf([
+        holding(sol, "solana", 11_899_602_000n, 1270),
+        holding(wsol, "solana", 7_659_957_000n, 818),
+      ]),
+    ).rows;
+
+    // Разные знаки у форм тут совпали, а суммировать нужно уметь и разные:
+    // складываются места, каждое со своим decimals.
+    expect(rows[0]!.places.map((place) => [place.symbol, place.amount])).toEqual([
+      ["SOL", 11_899_602_000n],
+      ["WSOL", 7_659_957_000n],
+    ]);
+  });
+
+  it("сводит мостовую расписку с монетой, которой она обеспечена", () => {
+    const rows = byAsset(
+      snapshotOf([
+        holding(eth, "ethereum", 1_000_000_000_000_000_000n, 2500),
+        holding(polygonWeth, "polygon", 1_000_000_000_000_000_000n, 2490),
+      ]),
+    ).rows;
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]!.symbol).toBe("ETH");
+    expect(rows[0]!.forms.map((form) => form.symbol)).toEqual(["ETH", "WETH"]);
+  });
+
+  it("не сводит Актив, отношение которого к Базовому не один к одному", () => {
+    // Один sUSDe — это 1,25 USDe. Сложенное количество было бы выдумкой,
+    // поэтому Базового актива у sUSDe нет вовсе.
+    const rows = byAsset(
+      snapshotOf([
+        holding(usde, "ethereum", 1_000_000_000_000_000_000n, 1000),
+        holding(susde, "ethereum", 1_000_000_000_000_000_000n, 1250),
+      ]),
+    ).rows;
+
+    expect(rows.map((row) => row.symbol)).toEqual(["sUSDe", "USDe"]);
+  });
+
+  it("оставляет одну форму без лишнего уровня: Актив без обёрток — сам себе строка", () => {
+    const rows = byAsset(snapshotOf([holding(sol, "solana", 1_000_000_000n, 200)])).rows;
+
+    expect(rows[0]!.forms).toHaveLength(1);
+    expect(rows[0]!.forms[0]!.symbol).toBe("SOL");
   });
 });
 

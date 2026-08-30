@@ -180,6 +180,21 @@ function assetIdentity(asset: Asset): string {
   }
 }
 
+/**
+ * Ключ группы строки: Базовый актив, если он объявлен, иначе сам Актив.
+ *
+ * Базовый актив — заявление про номинал: одна единица формы равна одной
+ * единице Базового актива (см. Asset.base). Именно поэтому в заголовке
+ * группы можно сложить КОЛИЧЕСТВО, а не только стоимость: 11,9 SOL плюс
+ * 7,66 WSOL — это ровно 19,56 SOL, а не приблизительно.
+ *
+ * Котировки при этом не смешиваются: каждая форма остаётся своей строкой
+ * внутри группы со своей ценой, и просадка мостовой эмиссии видна.
+ */
+function assetGroupKey(asset: Asset): string {
+  return asset.base === undefined ? assetIdentity(asset) : `base:${asset.base}`;
+}
+
 // ─────────── Разрез 1: стабильные против волатильных ───────────
 
 export type StabilityGroup = "stable" | "volatile";
@@ -367,9 +382,26 @@ export function bySource(snapshot: Snapshot): Slice<SourceRow> {
 
 // ─────────── Разрез 4: по Активу ───────────
 
-export type AssetRow = {
-  /** Тождественность строки: symbol не уникален, ключом его брать нельзя. */
+/**
+ * Одна форма Базового актива внутри строки: нативная монета, её обёртка либо
+ * мостовая расписка. У формы СВОЯ котировка — тем она и отдельна.
+ */
+export type AssetForm = {
+  /** Тождественность формы: symbol не уникален, ключом его брать нельзя. */
   identity: string;
+  symbol: string;
+  stable: boolean;
+  valueUsd: number;
+  /** Доля от общей стоимости Портфеля, а не от строки. */
+  share: number;
+  hasUnpriced: boolean;
+  places: AssetPlace[];
+};
+
+export type AssetRow = {
+  /** Ключ строки: Базовый актив либо тождественность единственной формы. */
+  identity: string;
+  /** Символ Базового актива, если он объявлен, иначе символ самой формы. */
   symbol: string;
   stable: boolean;
   /** Складывается по стоимости: она в Базовой валюте и общая для всех мест. */
@@ -377,6 +409,12 @@ export type AssetRow = {
   share: number;
   /** Хоть один Холдинг строки остался без цены, поэтому её стоимость занижена. */
   hasUnpriced: boolean;
+  /**
+   * Формы, из которых строка набралась, по убыванию стоимости. Одна форма —
+   * обычный случай: у большинства Активов обёрток нет.
+   */
+  forms: AssetForm[];
+  /** Все места строки разом, по убыванию стоимости: из них считается количество. */
   places: AssetPlace[];
 };
 
@@ -388,28 +426,58 @@ export type AssetRow = {
 export function byAsset(snapshot: Snapshot): Slice<AssetRow> {
   const totalValueUsd = sumValue(snapshot.holdings);
 
-  const rows = new Map<string, AssetRow>();
-  for (const holding of snapshot.holdings) {
-    const place = placeOf(holding);
+  // Формы собираются по котировке, строки — по Базовому активу. Два уровня,
+  // а не один: сложить количество можно только внутри Базового актива,
+  // а сравнивать котировки нужно между формами.
+  const forms = new Map<string, AssetForm>();
+  const groupOf = new Map<string, string>();
+  const symbols = new Map<string, string>();
 
+  for (const holding of snapshot.holdings) {
     const identity = assetIdentity(holding.asset);
-    const known = rows.get(identity);
+    const known = forms.get(identity);
     const valueUsd = (known?.valueUsd ?? 0) + valueOf(holding);
-    rows.set(identity, {
+    forms.set(identity, {
       identity,
       symbol: holding.asset.symbol,
       // Стабильность объявлена владельцем на Активе; если объявления
-      // разошлись внутри одного symbol, строка честнее считается стабильной,
+      // разошлись внутри одного symbol, форма честнее считается стабильной,
       // только когда стабильны все её места.
       stable: (known?.stable ?? true) && holding.asset.stable,
       valueUsd,
       share: shareOf(valueUsd, totalValueUsd),
       hasUnpriced: (known?.hasUnpriced ?? false) || holding.valueUsd === undefined,
-      places: [...(known?.places ?? []), place],
+      places: [...(known?.places ?? []), placeOf(holding)],
+    });
+
+    const group = assetGroupKey(holding.asset);
+    groupOf.set(identity, group);
+    // Символ группы — Базовый актив, а не форма: иначе заголовок назывался бы
+    // символом того, кто прочитался последним.
+    symbols.set(group, holding.asset.base ?? holding.asset.symbol);
+  }
+
+  const rows = new Map<string, AssetRow>();
+  for (const form of forms.values()) {
+    form.places.sort(byPlaceValueDesc);
+
+    const identity = groupOf.get(form.identity)!;
+    const known = rows.get(identity);
+    const valueUsd = (known?.valueUsd ?? 0) + form.valueUsd;
+    rows.set(identity, {
+      identity,
+      symbol: symbols.get(identity)!,
+      stable: (known?.stable ?? true) && form.stable,
+      valueUsd,
+      share: shareOf(valueUsd, totalValueUsd),
+      hasUnpriced: (known?.hasUnpriced ?? false) || form.hasUnpriced,
+      forms: [...(known?.forms ?? []), form],
+      places: [...(known?.places ?? []), ...form.places],
     });
   }
 
   for (const row of rows.values()) {
+    row.forms.sort(byValueDesc);
     row.places.sort(byPlaceValueDesc);
   }
 
@@ -549,12 +617,14 @@ function addressRow(
       valueUsd: (source?.valueUsd ?? 0) + valueOf(holding),
     });
 
-    const identity = assetIdentity(holding.asset);
+    // Та же группировка, что и в разрезе по Активу: SOL и WSOL на одном
+    // Адресе — одна строка, формы видны в раскрытии по их символам.
+    const identity = assetGroupKey(holding.asset);
     const known = assets.get(identity);
     const assetValueUsd = (known?.valueUsd ?? 0) + valueOf(holding);
     assets.set(identity, {
       identity,
-      symbol: holding.asset.symbol,
+      symbol: holding.asset.base ?? holding.asset.symbol,
       stable: (known?.stable ?? true) && holding.asset.stable,
       valueUsd: assetValueUsd,
       share: shareOf(assetValueUsd, valueUsd),
