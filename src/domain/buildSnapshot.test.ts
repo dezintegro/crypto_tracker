@@ -1155,15 +1155,62 @@ describe("Hyperliquid", () => {
       perpTransport({
         clearinghouseState: { marginSummary: { accountValue: "1234.56" } },
         spotClearinghouseState: { balances: [] },
+        [PRICES]: { "usd-coin": { usd: 1 } },
       }),
       noWait,
     );
 
     expect(snapshot.holdings).toHaveLength(1);
-    expect(snapshot.holdings[0]!.asset.symbol).toBe("USD");
-    expect(snapshot.holdings[0]!.amount).toBe(123_456n);
+    // Перп-счёт Hyperliquid обеспечен USDC, а не абстрактным долларом:
+    // equity выражено в нём, и сама площадка показывает его как USDC.
+    expect(snapshot.holdings[0]!.asset.symbol).toBe("USDC");
+    // Восемь знаков — столько же, сколько у USDC в споте Hyperliquid:
+    // на двух знаках дробная часть equity молча срезалась бы.
+    expect(snapshot.holdings[0]!.asset.decimals).toBe(8);
+    expect(snapshot.holdings[0]!.amount).toBe(123_456_000_000n);
     expect(snapshot.totalValueUsd).toBe(1234.56);
     expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("оценивает обеспечение перп-счёта котировкой USDC, а не единицей", async () => {
+    // USDC стоит не ровно доллар. Подставить единицу значило бы показывать
+    // цену, которой нет, и разойтись с самой площадкой на крупном счёте.
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport({
+        clearinghouseState: { marginSummary: { accountValue: "200.0" } },
+        spotClearinghouseState: { balances: [] },
+        [PRICES]: { "usd-coin": { usd: 0.9998 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings[0]!.priceUsd).toBe(0.9998);
+    expect(snapshot.totalValueUsd).toBeCloseTo(199.96, 10);
+    expect(snapshot.unpricedAssets).toEqual([]);
+  });
+
+  it("сводит обеспечение перп-счёта и спотовый USDC в один Базовый актив", async () => {
+    // На дашборде Hyperliquid это две строки — Spot Balance и Perps Balance, —
+    // и обе в USDC. Ключи у них разные (число знаков одно, но леджеры разные),
+    // а Базовый актив общий.
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport({
+        clearinghouseState: { marginSummary: { accountValue: "200.0" } },
+        spotClearinghouseState: spotState([{ coin: "USDC", token: 0, total: "50.0" }]),
+        spotMeta,
+        [PRICES]: { "usd-coin": { usd: 1 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.asset.key)).toEqual([
+      "hyperliquid:perp:USDC",
+      "hyperliquid:USDC",
+    ]);
+    expect(snapshot.holdings.map((holding) => holding.asset.base)).toEqual(["USDC", "USDC"]);
+    expect(snapshot.totalValueUsd).toBe(250);
   });
 
   it("не создаёт Холдинг из пустого перп-счёта", async () => {

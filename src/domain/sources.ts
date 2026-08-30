@@ -1346,6 +1346,29 @@ const PERP_BASE_ASSETS: Record<string, string> = {
   USDH: "USDH",
 };
 
+/**
+ * Обеспечение перп-счёта Hyperliquid. Перпы там маржинальны в USDC, и equity
+ * выражено в нём же — сама площадка показывает его строкой «USDC» рядом
+ * со спотовой. Абстрактным долларом это было бы неправдой сразу дважды:
+ * USDC стоит не ровно доллар, и строка разреза не встала бы рядом
+ * с остальным USDC владельца.
+ *
+ * Ключ отдельный от спотового: леджеры разные, и один и тот же Адрес
+ * приезжает из них двумя записями — ровно как две карточки на дашборде
+ * Hyperliquid. Базовый актив у них общий, поэтому в разрезе они складываются.
+ *
+ * Восемь знаков — столько же, сколько у спотового USDC (weiDecimals из
+ * spotMeta). На меньшем числе дробная часть equity срезалась бы молча.
+ */
+const hyperliquidCollateral: Asset = {
+  key: "hyperliquid:perp:USDC",
+  symbol: "USDC",
+  decimals: 8,
+  stable: true,
+  base: "USDC",
+  price: { kind: "coin", id: HYPERLIQUID_COIN_IDS.USDC! },
+};
+
 /** Спотовый остаток, как его отдаёт Hyperliquid. */
 type HyperliquidBalance = { coin?: unknown; token?: unknown; total?: unknown };
 
@@ -1422,10 +1445,10 @@ function hyperliquidSource(addresses: WatchedAddress[], stableSymbols: string[])
         if (typeof accountValue !== "string") {
           throw new Error("Hyperliquid не отдал equity перп-счёта: в ответе нет marginSummary");
         }
-        const perpAmount = toMinorUnitsFromText(accountValue, usdHolding.decimals);
+        const perpAmount = toMinorUnitsFromText(accountValue, hyperliquidCollateral.decimals);
         if (perpAmount > 0n) {
           readings.push({
-            asset: usdHolding,
+            asset: hyperliquidCollateral,
             amount: perpAmount,
             address,
             wallet: entry.wallet,
