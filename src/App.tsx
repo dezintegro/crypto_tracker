@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { buildSnapshot, createPriceCache } from "./domain/buildSnapshot";
 import { byAddress, byAsset, bySource, bySourceKind, byStability } from "./domain/slices";
 import type {
@@ -11,7 +11,11 @@ import type {
   StabilitySlice,
 } from "./domain/slices";
 import type { Snapshot } from "./domain/types";
+import { applyWatchlist, relabel } from "./domain/watchlist";
+import type { Watchlist } from "./domain/watchlist";
 import { config, isUsingExampleConfig } from "./config";
+import { AddressesPage } from "./AddressesPage";
+import { forgetWatchlist, loadWatchlist, saveWatchlist } from "./watchlistStore";
 import { httpTransport } from "./transport";
 import { formatAmount, formatMoment, formatShare, formatUsd } from "./format";
 import { toDecimalNumber } from "./domain/decimal";
@@ -22,43 +26,136 @@ const priceCache = createPriceCache();
 /** Разрезы, которые не помещаются на главный экран, живут вкладками. */
 type Tab = "source" | "asset" | "address";
 
+const ADDRESSES_ROUTE = "#/addresses";
+
+/**
+ * Две страницы — дашборд и Адреса — различаются хэшем. Роутер ради двух
+ * экранов был бы дороже самой задачи, а хэш переживает перезагрузку
+ * и работает без сервера.
+ */
+function useRoute(): string {
+  const [hash, setHash] = useState(() => window.location.hash);
+  useEffect(() => {
+    const listen = (): void => setHash(window.location.hash);
+    window.addEventListener("hashchange", listen);
+    return () => window.removeEventListener("hashchange", listen);
+  }, []);
+  return hash;
+}
+
+/**
+ * Что именно нужно пойти и прочитать. Ярлыки Кошельков сюда не входят:
+ * ярлык подписывает Адрес и ни на один остаток не влияет, поэтому его
+ * правка не должна стоить похода в сеть.
+ */
+function readingKey(list: Watchlist): string {
+  const addresses = list.entries
+    .map((entry) => `${entry.family}:${entry.address}:${entry.perp === true ? "p" : ""}`)
+    .join("|");
+  return `${addresses}#${list.perpDexes.hyperliquid ? "h" : ""}${list.perpDexes.lighter ? "l" : ""}`;
+}
+
+/** Сколько ждать после правки Списка, прежде чем идти в сеть за новым Снимком. */
+const REFRESH_DEBOUNCE_MS = 400;
+
 export function App() {
   const [snapshot, setSnapshot] = useState<Snapshot | undefined>(undefined);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | undefined>(undefined);
   const [tab, setTab] = useState<Tab>("source");
+  const route = useRoute();
+
+  const [stored, setStored] = useState(() => loadWatchlist(config));
+  const [canPersist, setCanPersist] = useState(true);
+
+  const effectiveConfig = useMemo(() => applyWatchlist(config, stored.list), [stored.list]);
+  // Читалка берёт конфигурацию из ссылки: пересобирать refresh на каждую
+  // правку Списка незачем, а устаревшее замыкание прочитало бы старые Адреса.
+  const configRef = useRef(effectiveConfig);
+  configRef.current = effectiveConfig;
+
+  // Сборка Снимка может начаться, пока не закончилась предыдущая: Адрес
+  // завели вторым подряд. Ответ обгоняющей сборки не должен затирать более
+  // свежую — иначе на экране окажется сумма для уже неверного Списка.
+  const run = useRef(0);
 
   const refresh = useCallback(async () => {
+    const id = (run.current += 1);
     setIsLoading(true);
     setError(undefined);
     try {
-      setSnapshot(await buildSnapshot(config, httpTransport, { priceCache }));
+      const built = await buildSnapshot(configRef.current, httpTransport, { priceCache });
+      if (id === run.current) {
+        setSnapshot(built);
+      }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (id === run.current) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
     } finally {
-      setIsLoading(false);
+      if (id === run.current) {
+        setIsLoading(false);
+      }
     }
   }, []);
 
+  // Правка Списка сама пересобирает Снимок: сумма отвечает тому Списку,
+  // который виден, а не тому, который был при загрузке страницы.
+  const key = readingKey(stored.list);
   useEffect(() => {
-    void refresh();
-  }, [refresh]);
+    const timer = window.setTimeout(() => void refresh(), REFRESH_DEBOUNCE_MS);
+    return () => window.clearTimeout(timer);
+  }, [refresh, key]);
+
+  const changeWatchlist = useCallback((list: Watchlist) => {
+    setStored((previous) => ({ ...previous, list, seeded: false }));
+    setCanPersist(saveWatchlist(list));
+  }, []);
+
+  const reseed = useCallback(() => {
+    forgetWatchlist();
+    setStored(loadWatchlist(config));
+  }, []);
+
+  // Ярлыки Кошельков берутся из Списка, а не из Снимка: переименование
+  // Кошелька видно сразу и не стоит похода в сеть — ярлык подписывает Адрес
+  // и ни на один остаток не влияет (CONTEXT.md, «Кошелёк»).
+  const shown = useMemo(
+    () => (snapshot === undefined ? undefined : relabel(snapshot, stored.list)),
+    [snapshot, stored.list],
+  );
 
   // Разрезы — чистые функции над готовым Снимком: пересчитывать их
   // на каждую перерисовку незачем, а запросов они не делают вовсе.
   const slices = useMemo(
     () =>
-      snapshot === undefined
+      shown === undefined
         ? undefined
         : {
-            stability: byStability(snapshot),
-            sourceKind: bySourceKind(snapshot),
-            source: bySource(snapshot),
-            asset: byAsset(snapshot),
-            address: byAddress(snapshot),
+            stability: byStability(shown),
+            sourceKind: bySourceKind(shown),
+            source: bySource(shown),
+            asset: byAsset(shown),
+            address: byAddress(shown),
           },
-    [snapshot],
+    [shown],
   );
+
+  if (route === ADDRESSES_ROUTE) {
+    return (
+      <AddressesPage
+        list={stored.list}
+        seeded={stored.seeded}
+        dropped={stored.dropped}
+        canPersist={canPersist}
+        onChange={changeWatchlist}
+        onReseed={reseed}
+        onBack={() => {
+          window.location.hash = "#/";
+        }}
+      />
+    );
+  }
 
   return (
     <div className="app" data-busy={isLoading} aria-busy={isLoading}>
@@ -66,26 +163,35 @@ export function App() {
         <div>
           <h1>Портфель</h1>
           <p className="at">
-            {snapshot === undefined
+            {shown === undefined
               ? isLoading
                 ? "Собираю Снимок…"
                 : "Снимка ещё нет"
-              : `Снимок собран ${formatMoment(snapshot.at)}`}
+              : `Снимок собран ${formatMoment(shown.at)}`}
           </p>
         </div>
-        <button type="button" onClick={() => void refresh()} disabled={isLoading}>
-          {isLoading ? "Обновляю…" : "Обновить"}
-        </button>
+        <div className="actions">
+          <a className="button" href={ADDRESSES_ROUTE}>
+            Адреса
+            <span className="count">{stored.list.entries.length}</span>
+          </a>
+          <button type="button" onClick={() => void refresh()} disabled={isLoading}>
+            {isLoading ? "Обновляю…" : "Обновить"}
+          </button>
+        </div>
       </header>
 
       {/* До первого Снимка суммы нет вовсе: ноль здесь читался бы как ответ. */}
-      <p className="total">{snapshot === undefined ? "—" : formatUsd(snapshot.totalValueUsd)}</p>
+      <p className="total">{shown === undefined ? "—" : formatUsd(shown.totalValueUsd)}</p>
 
       <div className="notes">
-        {isUsingExampleConfig && (
+        {/* Пустой Список — это не поломка, а состояние свежего браузера:
+            считать нечего, и сказать об этом надо прямо. */}
+        {stored.list.entries.length === 0 && (
           <p className="note">
-            Используется пример конфигурации. Скопируйте <code>src/config.example.ts</code> в{" "}
-            <code>src/config.local.ts</code> и впишите свой Адрес.
+            Ни одного Адреса не отслеживается.{" "}
+            <a href={ADDRESSES_ROUTE}>Заведите Адрес</a>, чтобы было что считать.
+            {isUsingExampleConfig && " Файл конфигурации сейчас — пример из репозитория."}
           </p>
         )}
 
@@ -96,17 +202,17 @@ export function App() {
         )}
 
         {/* Полнота неотделима от суммы: неполный Снимок не показывается полным. */}
-        {snapshot !== undefined && snapshot.unavailableSources.length > 0 && (
+        {shown !== undefined && shown.unavailableSources.length > 0 && (
           <p className="alert" role="alert">
             Данные неполные: не ответили{" "}
-            {snapshot.unavailableSources.map((source) => source.title).join(", ")}. Показанная
+            {shown.unavailableSources.map((source) => source.title).join(", ")}. Показанная
             сумма занижена.
           </p>
         )}
 
-        {snapshot !== undefined && snapshot.unpricedAssets.length > 0 && (
+        {shown !== undefined && shown.unpricedAssets.length > 0 && (
           <p className="alert" role="alert">
-            Без цены: {unpricedLabel(snapshot.unpricedAssets)}. Эти Активы есть в Портфеле,
+            Без цены: {unpricedLabel(shown.unpricedAssets)}. Эти Активы есть в Портфеле,
             но в сумму не вошли.
           </p>
         )}
