@@ -18,7 +18,12 @@ export function createPriceCache(): PriceCache {
 /** Цена, которую нужно спрашивать у источника цен. */
 type FetchedPriceRef = Extract<PriceRef, { kind: "coin" | "contract" }>;
 
-/** CoinGecko отвечает адресами в нижнем регистре — ключ должен совпадать. */
+/**
+ * Ключ кэша не зависит от регистра записи контракта: один и тот же Актив,
+ * записанный в конфигурации по-разному, не должен спрашиваться дважды.
+ * Регистр — свойство записи, а не Актива: у EVM-адреса он контрольная сумма,
+ * у base58 Tron — часть самой записи.
+ */
 export function priceKey(ref: FetchedPriceRef): string {
   return ref.kind === "coin"
     ? `coin:${ref.id}`
@@ -102,8 +107,15 @@ export async function fillPriceCache(
       const response = (await fetchPrices(
         `https://api.coingecko.com/api/v3/simple/token_price/${platform}?contract_addresses=${contracts.join(",")}&vs_currencies=usd`,
       )) as Record<string, { usd?: number } | undefined>;
+      // Ключ ответа приходит в регистре CoinGecko, а не в нашем: на EVM это
+      // нижний регистр, а на Tron — исходный смешанный, даже если спросить
+      // ловеркейсом. Прямое обращение по contract.toLowerCase() промахнулось бы,
+      // цена молча не попала бы в кэш, и Актив уехал бы в unpricedAssets.
+      const byContract = new Map(
+        Object.entries(response).map(([key, value]) => [key.toLowerCase(), value]),
+      );
       for (const contract of contracts) {
-        const priceUsd = response[contract.toLowerCase()]?.usd;
+        const priceUsd = byContract.get(contract.toLowerCase())?.usd;
         if (priceUsd !== undefined) {
           cache.set(priceKey({ kind: "contract", platform, contract }), {
             priceUsd,

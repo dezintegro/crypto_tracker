@@ -30,7 +30,9 @@ async function readSource(
 ): Promise<SourceResult> {
   try {
     const readings = await withDeadline(
-      withRetry(() => source.read({ transport, signal }), retry),
+      // Пауза приходит Источнику той же, что и ретраям: ритм запросов —
+      // часть способа чтения, и тест не должен платить за него ожиданием.
+      withRetry(() => source.read({ transport, signal, sleep: retry.sleep }), retry),
       signal,
     );
     return { ok: true, source, readings };
@@ -57,10 +59,13 @@ export async function buildSnapshot(
   const deadline = setTimeout(() => controller.abort(), options.deadlineMs ?? 20_000);
 
   try {
-    const results: SourceResult[] = [];
-    for (const source of listSources(config)) {
-      results.push(await readSource(source, transport, controller.signal, retry));
-    }
+    // Источники опрашиваются одновременно: они независимы, а последовательный
+    // обход складывал бы их задержки — у Tron собственный ритм в один запрос
+    // в секунду, и он один съедал бы заметную часть общего срока.
+    // readSource никогда не отклоняется, поэтому Promise.all здесь безопасен.
+    const results: SourceResult[] = await Promise.all(
+      listSources(config).map((source) => readSource(source, transport, controller.signal, retry)),
+    );
 
     const unavailableSources: Unavailable[] = results
       .filter((result) => !result.ok)
@@ -87,6 +92,7 @@ export async function buildSnapshot(
       const priceUsd = priceOf(priceCache, reading.asset.price);
       return {
         sourceId: source.id,
+        sourceTitle: source.title,
         sourceKind: source.kind,
         address: reading.address,
         asset: reading.asset,

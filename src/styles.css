@@ -1,0 +1,441 @@
+/* Оформление личного трекера: обычный CSS, без библиотек компонентов. */
+
+:root {
+  --bg: #f6f7f9;
+  --panel: #ffffff;
+  --ink: #16191d;
+  --ink-dim: #666f7a;
+  --line: #e2e5ea;
+  --accent: #2f6fd0;
+  --stable: #2f8f5b;
+  --volatile: #d08a2f;
+  --alert: #c0392b;
+  --alert-bg: #fdeceb;
+  --note-bg: #eef4fd;
+
+  color-scheme: light dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14171b;
+    --panel: #1c2026;
+    --ink: #e8ebee;
+    --ink-dim: #98a1ac;
+    --line: #2b313a;
+    --accent: #6fa4ec;
+    --stable: #5cba86;
+    --volatile: #e0a75a;
+    --alert: #ef8074;
+    --alert-bg: #3a2320;
+    --note-bg: #1e2836;
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font: 15px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+
+.app {
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 24px 20px 64px;
+}
+
+/* ─── шапка ─── */
+
+.top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 16px;
+  flex-wrap: wrap;
+}
+
+.top h1 {
+  margin: 0;
+  font-size: 20px;
+  letter-spacing: 0.01em;
+}
+
+.at {
+  margin: 4px 0 0;
+  color: var(--ink-dim);
+  font-size: 13px;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  padding: 8px 14px;
+  cursor: pointer;
+}
+
+button:hover:not(:disabled) {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+/* ─── общая сумма ─── */
+
+.total {
+  margin: 20px 0 0;
+  font-size: 44px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: -0.02em;
+}
+
+.app[data-busy="true"] .total {
+  opacity: 0.55;
+}
+
+.notes {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 14px 0 0;
+}
+
+.note,
+.alert {
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: 8px;
+  font-size: 13px;
+  background: var(--note-bg);
+}
+
+.alert {
+  background: var(--alert-bg);
+  color: var(--alert);
+}
+
+.note code {
+  font-size: 12px;
+}
+
+/* ─── панели ─── */
+
+.panels {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(320px, 1fr));
+  gap: 16px;
+  margin-top: 24px;
+}
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 16px 18px 18px;
+}
+
+.panel h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ink-dim);
+}
+
+.panel .hint {
+  margin: 4px 0 14px;
+  font-size: 12px;
+  color: var(--ink-dim);
+}
+
+/* ─── полоса долей ─── */
+
+.bar {
+  display: flex;
+  height: 10px;
+  border-radius: 5px;
+  overflow: hidden;
+  background: var(--line);
+  margin-bottom: 14px;
+}
+
+.bar span {
+  display: block;
+  height: 100%;
+}
+
+.bar .stable {
+  background: var(--stable);
+}
+
+.bar .volatile {
+  background: var(--volatile);
+}
+
+.bar .kind-onchain {
+  background: var(--accent);
+}
+
+.bar .kind-perp-dex {
+  background: var(--volatile);
+}
+
+.bar .kind-exchange {
+  background: var(--ink-dim);
+}
+
+/* ─── строки разреза ─── */
+
+.rows {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.rows li {
+  display: grid;
+  grid-template-columns: 12px 1fr auto auto;
+  align-items: baseline;
+  gap: 10px;
+  padding: 7px 0;
+  border-top: 1px solid var(--line);
+}
+
+.rows li:first-child {
+  border-top: none;
+}
+
+.dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  align-self: center;
+}
+
+.dot.stable {
+  background: var(--stable);
+}
+
+.dot.volatile {
+  background: var(--volatile);
+}
+
+.dot.kind-onchain {
+  background: var(--accent);
+}
+
+.dot.kind-perp-dex {
+  background: var(--volatile);
+}
+
+.dot.kind-exchange {
+  background: var(--ink-dim);
+}
+
+.value {
+  font-variant-numeric: tabular-nums;
+}
+
+.share {
+  color: var(--ink-dim);
+  font-variant-numeric: tabular-nums;
+  min-width: 58px;
+  text-align: right;
+}
+
+.depeg {
+  margin: 14px 0 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: var(--alert-bg);
+  color: var(--alert);
+  font-size: 13px;
+}
+
+.depeg ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+
+/* ─── вкладки ─── */
+
+.tabs {
+  margin-top: 24px;
+}
+
+.tablist {
+  display: flex;
+  gap: 8px;
+  margin-bottom: -1px;
+}
+
+.tablist button {
+  border-radius: 10px 10px 0 0;
+  border-bottom-color: transparent;
+  background: transparent;
+  color: var(--ink-dim);
+}
+
+.tablist button[aria-selected="true"] {
+  background: var(--panel);
+  border-color: var(--line);
+  border-bottom-color: var(--panel);
+  color: var(--ink);
+}
+
+.tabpanel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 0 12px 12px 12px;
+  padding: 10px 18px 16px;
+}
+
+/* ─── таблица Источников ─── */
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+th {
+  text-align: left;
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--ink-dim);
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+td {
+  padding: 9px 0;
+  border-bottom: 1px solid var(--line);
+}
+
+tr:last-child td {
+  border-bottom: none;
+}
+
+td.num,
+th.num {
+  text-align: right;
+}
+
+.kind-tag {
+  font-size: 12px;
+  color: var(--ink-dim);
+}
+
+/* ─── разрез по Активу ─── */
+
+.asset {
+  border-bottom: 1px solid var(--line);
+}
+
+.asset:last-child {
+  border-bottom: none;
+}
+
+/* Раскрытие рисуется своим значком: display:grid убирает штатный маркер
+   у summary, и строка осталась бы без признака того, что она раскрывается. */
+.asset summary {
+  display: grid;
+  /* Пять колонок: маркер, название с подписями, количество, стоимость, доля.
+     Количество добавилось вместе с историей «видеть количество, а не только
+     стоимость», и трёхколоночная сетка перестала его вмещать. */
+  grid-template-columns: 14px minmax(0, 1fr) auto auto 4.5rem;
+  align-items: baseline;
+  gap: 12px;
+  padding: 10px 0;
+  cursor: pointer;
+  list-style: none;
+  font-variant-numeric: tabular-nums;
+}
+
+.asset summary::-webkit-details-marker {
+  display: none;
+}
+
+.asset summary::before {
+  content: "▸";
+  color: var(--ink-dim);
+}
+
+.asset[open] summary::before {
+  content: "▾";
+}
+
+.symbol {
+  font-weight: 600;
+}
+
+.tag {
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--ink-dim);
+  border: 1px solid var(--line);
+}
+
+.places {
+  margin: 0 0 12px;
+  padding: 0 0 0 18px;
+  font-size: 13px;
+}
+
+.places td {
+  border-bottom: none;
+  padding: 4px 0;
+  color: var(--ink-dim);
+}
+
+.places td.amount {
+  color: var(--ink);
+  text-align: right;
+  padding-right: 14px;
+}
+
+.places td.value {
+  text-align: right;
+  color: var(--ink);
+}
+
+.empty {
+  color: var(--ink-dim);
+  padding: 14px 0;
+}
+
+/* Подпись Источниками у одноимённых строк разреза по Активу. */
+.asset summary .amount {
+  color: var(--ink-dim);
+  white-space: nowrap;
+}
+
+.asset summary .share {
+  text-align: right;
+  color: var(--ink-dim);
+}
+
+.asset .where {
+  margin-left: 0.5rem;
+  font-size: 0.78rem;
+  color: var(--muted, #6b7280);
+  font-weight: 400;
+}

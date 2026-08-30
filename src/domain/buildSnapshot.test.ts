@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { encodeFunctionResult, parseAbi } from "viem";
 import { buildSnapshot, createPriceCache } from "./buildSnapshot";
 import { HttpError } from "./httpError";
-import type { Config, NetworkConfig, TokenAsset, Transport } from "./types";
+import type { Config, NetworkConfig, SolanaTokenAsset, TokenAsset, Transport } from "./types";
 
 const ethereum: NetworkConfig = {
   id: "ethereum",
@@ -83,6 +83,48 @@ describe("buildSnapshot", () => {
     expect(holding.asset.symbol).toBe("ETH");
     expect(holding.sourceId).toBe("ethereum");
     expect(holding.valueUsd).toBe(3000);
+  });
+
+  it("несёт в Холдинге название Источника: Снимок самодостаточен для разрезов", async () => {
+    const snapshot = await buildSnapshot(
+      config,
+      fakeTransport({
+        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        [PRICES]: { ethereum: { usd: 2000 } },
+      }),
+    );
+
+    // Разрез по Источнику берёт название отсюда, а не из конфигурации:
+    // заглядывать за ним в конфигурацию значило бы досчитывать разрез.
+    expect(snapshot.holdings[0]!.sourceTitle).toBe("Ethereum");
+  });
+
+  it("спрашивает у узлов именно объявленный EVM-Адрес", async () => {
+    // Без этой проверки опечатка в передаче Адреса дала бы ноль Холдингов,
+    // который неотличим от честного «на Адресе пусто».
+    const asked: unknown[] = [];
+    const transport: Transport = async (url, init) => {
+      if (url.includes(PRICES)) {
+        return { ethereum: { usd: 2000 }, "polygon-ecosystem-token": { usd: 0.5 } };
+      }
+      const body = JSON.parse(init!.body!) as { method: string; params: unknown[] };
+      asked.push({ url, method: body.method, params: body.params });
+      return { result: "0x14d1120d7b160000" };
+    };
+
+    await buildSnapshot(
+      { evmAddress: config.evmAddress, networks: [ethereum, polygon] },
+      transport,
+      noWait,
+    );
+
+    expect(asked).toHaveLength(2);
+    for (const call of asked as { method: string; params: unknown[] }[]) {
+      expect(call.method).toBe("eth_getBalance");
+      expect(call.params[0]).toBe(config.evmAddress);
+    }
+    // Один Адрес объявлен один раз и прочитан в обеих включённых Сетях.
+    expect(new Set((asked as { url: string }[]).map((call) => call.url)).size).toBe(2);
   });
 
   it("складывает стоимости Холдингов в общую стоимость Портфеля", async () => {
@@ -418,6 +460,32 @@ describe("токены Сети", () => {
     ]);
     expect(snapshot.totalValueUsd).toBe(4250);
     expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("оставляет Стабильный актив стабильным, даже когда он торгуется по $0.87", async () => {
+    const depegged: Transport = async (url, init) => {
+      if (url.includes("api.coingecko.com")) {
+        return url.includes("token_price")
+          ? {
+              "0xdac17f958d2ee523a2206206994597c13d831ec7": { usd: 1 },
+              // Отвязка: объявленная стабильность разошлась с котировкой.
+              "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48": { usd: 0.87 },
+            }
+          : { ethereum: { usd: 2000 } };
+      }
+      const body = JSON.parse(init!.body!) as { method: string };
+      return body.method === "eth_getBalance"
+        ? { result: "0x0" }
+        : multicallResponse([0n, 1_000_000_000n]);
+    };
+
+    const snapshot = await buildSnapshot(withTokens, depegged, noWait);
+
+    // Категорию задаёт объявление владельца, а не цена: Снимок несёт и то,
+    // и другое, а предупреждение об отвязке строится разрезом.
+    expect(snapshot.holdings[0]!.asset.stable).toBe(true);
+    expect(snapshot.holdings[0]!.priceUsd).toBe(0.87);
+    expect(snapshot.holdings[0]!.valueUsd).toBe(870);
   });
 
   it("не показывает Актив с нулевым остатком", async () => {
@@ -1448,5 +1516,1553 @@ describe("перп-дексы вместе", () => {
     expect(requests).toEqual([]);
     expect(snapshot.unavailableSources).toEqual([]);
     expect(snapshot.totalValueUsd).toBe(0);
+  });
+});
+
+describe("Tron", () => {
+  const TRONGRID = "api.trongrid.io";
+
+  /** Живой Адрес и его hex-форма: контрольная сумма base58 у обоих сходится. */
+  const tronAddress = "TMuA6YqfCeX8EhbfYEg5y7S4DqzSJireY9";
+  const ownerHex = "4182dd6b9966724ae2fdc79b416c7588da67ff1b35";
+
+  const usdtContract = "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t";
+  const usdtHex = "41a614f803b6fd780986a42c78ec9c7f77e6ded13c";
+
+  const usdt: TokenAsset = {
+    key: "tron:TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+    symbol: "USDT",
+    decimals: 6,
+    stable: true,
+    price: { kind: "coin", id: "tether" },
+    contract: usdtContract,
+  };
+
+  const onlyTron: Config = {
+    evmAddress: config.evmAddress,
+    networks: [],
+    tronAddress,
+    tronTokens: [usdt],
+  };
+
+  /** Слово из тридцати двух байт, как его отдаёт constant_result. */
+  function balanceOf(amount: bigint) {
+    return { result: { result: true }, constant_result: [amount.toString(16).padStart(64, "0")] };
+  }
+
+  /** Состояние Адреса, как его отдаёт /v1/accounts. */
+  function account(fields: Record<string, unknown>) {
+    return { data: [{ address: ownerHex, ...fields }], success: true, meta: { page_size: 1 } };
+  }
+
+  /** Адрес без активации: узел ответил успехом, состояния нет. */
+  const notActivated = { data: [], success: true, meta: { page_size: 1 } };
+
+  /**
+   * Фейковый TronGrid. Остатки Активов приходят POST-ами на один и тот же адрес
+   * и различаются телом, поэтому ответ подбирается по адресу контракта из тела;
+   * в `log` запрос попадает адресом вместе с этим контрактом.
+   */
+  function tronTransport(routes: Record<string, Route>, log?: string[]): Transport {
+    return async (url, init) => {
+      const contract =
+        init?.body === undefined
+          ? undefined
+          : (JSON.parse(init.body) as { contract_address?: string }).contract_address;
+      const target = contract === undefined ? url : `${url} ${contract}`;
+      log?.push(target);
+
+      const key = Object.keys(routes).find((candidate) => target.includes(candidate));
+      if (key === undefined) {
+        throw new Error(`Фейковый transport не знает запроса: ${target}`);
+      }
+      const route = routes[key];
+      return typeof route === "function" ? (route as () => unknown)() : route;
+    };
+  }
+
+  /** Пауза, которую Источник попросил выждать: тест её записывает, а не ждёт. */
+  function recordedWaits() {
+    const waits: number[] = [];
+    const sleep = async (ms: number): Promise<void> => {
+      waits.push(ms);
+    };
+    return { waits, options: { attempts: 2, sleep } };
+  }
+
+  it("читает TRX и TRC20 фиксированного списка", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTron,
+      tronTransport({
+        // 35.216519 TRX в сунах, некавыченным числом JSON — так его и отдают.
+        [`/v1/accounts/${ownerHex}`]: account({ balance: 35_216_519 }),
+        [usdtHex]: balanceOf(3_100_000n),
+        [PRICES]: { tron: { usd: 0.34 }, tether: { usd: 1 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.asset.symbol)).toEqual(["TRX", "USDT"]);
+    expect(snapshot.holdings.map((holding) => holding.amount)).toEqual([35_216_519n, 3_100_000n]);
+    // Шесть знаков у обоих: восемнадцать завысили бы количество в 10^12 раз.
+    expect(snapshot.holdings.map((holding) => holding.asset.decimals)).toEqual([6, 6]);
+    expect(snapshot.holdings[0]!.sourceKind).toBe("onchain");
+    expect(snapshot.holdings[0]!.address).toBe(tronAddress);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("спрашивает Активы у контрактов, а Адрес переводит в hex", async () => {
+    const requests: string[] = [];
+
+    await buildSnapshot(
+      onlyTron,
+      tronTransport(
+        {
+          [`/v1/accounts/${ownerHex}`]: account({ balance: 1 }),
+          [usdtHex]: balanceOf(1n),
+          [PRICES]: { tron: { usd: 0.34 }, tether: { usd: 1 } },
+        },
+        requests,
+      ),
+      noWait,
+    );
+
+    // Адрес ушёл в hex-форме с префиксом 41, а не ловеркейсом base58,
+    // на котором ломается контрольная сумма.
+    expect(requests[0]).toBe(`https://api.trongrid.io/v1/accounts/${ownerHex}`);
+    expect(requests[1]).toBe(
+      `https://api.trongrid.io/wallet/triggerconstantcontract ${usdtHex}`,
+    );
+  });
+
+  it("складывает застейканный и делегированный TRX со свободным остатком", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTron,
+      tronTransport({
+        // Корзины стейка в balance не входят: один только свободный остаток
+        // занизил бы сумму владельца в разы (ADR-0004).
+        [`/v1/accounts/${ownerHex}`]: account({
+          balance: 1_000_000,
+          frozenV2: [{ amount: 2_000_000 }, { amount: 3_000_000, type: "ENERGY" }, { type: "TRON_POWER" }],
+          unfrozenV2: [{ unfreeze_amount: 4_000_000, unfreeze_expire_time: 1_788_421_389_000 }],
+          delegated_frozenV2_balance_for_bandwidth: 5_000_000,
+          frozen: [{ frozen_balance: 7_000_000, expire_time: 1_650_944_973_000 }],
+          account_resource: {
+            delegated_frozenV2_balance_for_energy: 6_000_000,
+            // Чужой стейк, делегированный владельцу: это не его деньги.
+            acquired_delegated_frozenV2_balance_for_energy: 900_000_000,
+          },
+        }),
+        [usdtHex]: balanceOf(0n),
+        [PRICES]: { tron: { usd: 0.5 }, tether: { usd: 1 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toHaveLength(1);
+    expect(snapshot.holdings[0]!.amount).toBe(28_000_000n);
+    expect(snapshot.totalValueUsd).toBe(14);
+  });
+
+  it("считает отсутствующий ключ balance нулём TRX, не роняя Источник", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTron,
+      tronTransport({
+        // Ровно ноль TRX: ключа balance в объекте нет вовсе. Уронить из-за
+        // этого Источник значило бы потерять весь TRC20 Адреса.
+        [`/v1/accounts/${ownerHex}`]: account({
+          create_time: 1_533_891_702_000,
+          trc20: [{ [usdtContract]: "103712923" }],
+        }),
+        [usdtHex]: balanceOf(103_712_923n),
+        [PRICES]: { tron: { usd: 0.34 }, tether: { usd: 1 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.asset.symbol)).toEqual(["USDT"]);
+    expect(snapshot.holdings[0]!.amount).toBe(103_712_923n);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("читает TRC20 Адреса без активации, а не выдаёт его за пустой", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTron,
+      tronTransport({
+        // Адрес никогда не получал TRX: состояния нет, но TRC20 он держит.
+        // Прочитать этот ответ как «средств нет» значило бы занизить сумму
+        // на весь остаток при формально полном Снимке.
+        [`/v1/accounts/${ownerHex}`]: notActivated,
+        [usdtHex]: balanceOf(478_391_200n),
+        [PRICES]: { tron: { usd: 0.34 }, tether: { usd: 1 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.asset.symbol)).toEqual(["USDT"]);
+    expect(snapshot.holdings[0]!.amount).toBe(478_391_200n);
+    expect(snapshot.totalValueUsd).toBe(478.3912);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("не берёт состав Активов из массива trc20", async () => {
+    const requests: string[] = [];
+    const scamContract = "TS6dcmkzuthz48t3HsWEmGxKGtv19icco1";
+
+    const snapshot = await buildSnapshot(
+      onlyTron,
+      tronTransport(
+        {
+          // В массиве лежит нарисованный для фишинга баланс с чужим symbol.
+          // Состав задаёт конфигурация, а не ответ узла (ADR-0002).
+          [`/v1/accounts/${ownerHex}`]: account({
+            balance: 1_000_000,
+            // Значение USDT в массиве намеренно расходится с ответом контракта:
+            // так видно, что состав и количество взяты не отсюда.
+            trc20: [
+              { [scamContract]: "999666888000000000000000001" },
+              { [usdtContract]: "999999999" },
+            ],
+          }),
+          [usdtHex]: balanceOf(3_100_000n),
+          [PRICES]: { tron: { usd: 0.34 }, tether: { usd: 1 } },
+        },
+        requests,
+      ),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.asset.symbol)).toEqual(["TRX", "USDT"]);
+    expect(snapshot.holdings[1]!.amount).toBe(3_100_000n);
+    expect(requests.some((url) => url.includes(scamContract))).toBe(false);
+  });
+
+  it("сохраняет восемнадцатизначное количество без потери разрядов", async () => {
+    const bigToken: TokenAsset = { ...usdt, key: "tron:big", symbol: "BIG", decimals: 18 };
+
+    const snapshot = await buildSnapshot(
+      { ...onlyTron, tronTokens: [bigToken] },
+      tronTransport({
+        [`/v1/accounts/${ownerHex}`]: notActivated,
+        // Приведение к числу с плавающей точкой дало бы 9.99666888e+26.
+        [usdtHex]: balanceOf(999_666_888_000_000_000_000_000_001n),
+        [PRICES]: { tron: { usd: 0.34 }, tether: { usd: 1 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings[0]!.amount).toBe(999_666_888_000_000_000_000_000_001n);
+  });
+
+  it("не выдаёт неудачный вызов контракта за нулевой остаток", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTron,
+      tronTransport({
+        [`/v1/accounts/${ownerHex}`]: account({ balance: 1_000_000 }),
+        // Неудача приходит статусом 200 и телом без constant_result.
+        [usdtHex]: { result: { code: "CONTRACT_VALIDATE_ERROR", message: "536d61" } },
+        [PRICES]: { tron: { usd: 0.34 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["tron"]);
+    expect(snapshot.unavailableSources[0]!.reason).toContain("CONTRACT_VALIDATE_ERROR");
+  });
+
+  it("не выдаёт не-uint256 ответ контракта за астрономический остаток", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTron,
+      tronTransport({
+        [`/v1/accounts/${ownerHex}`]: account({ balance: 1_000_000 }),
+        // Успешный вызов, вернувший строку вместо числа: 192 hex-символа
+        // ABI-кодированного symbol(). BigInt проглотил бы это молча.
+        [usdtHex]: {
+          result: { result: true },
+          constant_result: [
+            "0000000000000000000000000000000000000000000000000000000000000020" +
+              "0000000000000000000000000000000000000000000000000000000000000004" +
+              "5553445400000000000000000000000000000000000000000000000000000000",
+          ],
+        },
+        [PRICES]: { tron: { usd: 0.34 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["tron"]);
+    expect(snapshot.unavailableSources[0]!.reason).toContain("256-битным");
+  });
+
+  it("не считает Актив с нулевым остатком Холдингом", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTron,
+      tronTransport({
+        [`/v1/accounts/${ownerHex}`]: notActivated,
+        [usdtHex]: balanceOf(0n),
+        [PRICES]: { tron: { usd: 0.34 }, tether: { usd: 1 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.totalValueUsd).toBe(0);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("отвергает Адрес в форме 0x вместо тихого нуля", async () => {
+    const requests: string[] = [];
+
+    const snapshot = await buildSnapshot(
+      // Та же форма, в которой лежит evmAddress: TronGrid принял бы её
+      // и ответил успехом с пустым состоянием.
+      { ...onlyTron, tronAddress: "0xa614f803b6fd780986a42c78ec9c7f77e6ded13c" },
+      tronTransport(
+        {
+          [TRONGRID]: notActivated,
+          [PRICES]: { tron: { usd: 0.34 } },
+        },
+        requests,
+      ),
+      noWait,
+    );
+
+    expect(requests.some((url) => url.includes(TRONGRID))).toBe(false);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["tron"]);
+    expect(snapshot.unavailableSources[0]!.reason).toContain("0x");
+  });
+
+  it("не выдаёт опечатку в Адресе за пустой Адрес", async () => {
+    const snapshot = await buildSnapshot(
+      // Один символ изменён: контрольная сумма base58check не сходится.
+      { ...onlyTron, tronAddress: "TMuA6YqfCeX8EhbfYEg5y7S4DqzSJireY8" },
+      tronTransport({
+        [TRONGRID]: notActivated,
+        [PRICES]: { tron: { usd: 0.34 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["tron"]);
+    expect(snapshot.unavailableSources[0]!.reason).toContain("Контрольная сумма");
+  });
+
+  it("принимает Адрес, записанный в hex с префиксом 41", async () => {
+    const snapshot = await buildSnapshot(
+      { ...onlyTron, tronAddress: ownerHex },
+      tronTransport({
+        [`/v1/accounts/${ownerHex}`]: account({ balance: 35_216_519 }),
+        [usdtHex]: balanceOf(0n),
+        [PRICES]: { tron: { usd: 0.34 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.amount)).toEqual([35_216_519n]);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("разносит запросы к TronGrid во времени", async () => {
+    const { waits, options } = recordedWaits();
+
+    await buildSnapshot(
+      onlyTron,
+      tronTransport({
+        [`/v1/accounts/${ownerHex}`]: account({ balance: 1_000_000 }),
+        [usdtHex]: balanceOf(3_100_000n),
+        [PRICES]: { tron: { usd: 0.34 }, tether: { usd: 1 } },
+      }),
+      options,
+    );
+
+    // Без ключа TronGrid отдаёт ровно один запрос в секунду: залпом
+    // прочиталась бы часть Активов, а остальные ушли бы в 429.
+    expect(waits.filter((ms) => ms > 1000)).toHaveLength(1);
+  });
+
+  it("выжидает суспензию TronGrid после превышения лимита", async () => {
+    const { waits, options } = recordedWaits();
+    let refused = false;
+
+    const snapshot = await buildSnapshot(
+      onlyTron,
+      tronTransport({
+        [`/v1/accounts/${ownerHex}`]: () => {
+          if (refused) {
+            return account({ balance: 1_000_000 });
+          }
+          refused = true;
+          // Лимит превышен: обслуживание суспендировано на пять секунд,
+          // ни одного заголовка ratelimit в ответе нет.
+          throw new HttpError(`${TRONGRID}/v1/accounts`, 429, {
+            Error: "request rate exceeded the allowed_rps(1), and the query server is suspended for 5 s.",
+          });
+        },
+        [usdtHex]: balanceOf(3_100_000n),
+        [PRICES]: { tron: { usd: 0.34 }, tether: { usd: 1 } },
+      }),
+      options,
+    );
+
+    // Повторная попытка не бьёт в TronGrid посреди суспензии, поэтому
+    // Источник дочитывается, а не объявляется недоступным.
+    expect(waits.some((ms) => ms > 5000)).toBe(true);
+    expect(snapshot.holdings.map((holding) => holding.asset.symbol)).toEqual(["TRX", "USDT"]);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("не отменяет остальные Источники, когда TronGrid недоступен", async () => {
+    const snapshot = await buildSnapshot(
+      { ...onlyTron, networks: [ethereum] },
+      tronTransport({
+        "ethereum-rpc.publicnode.com": { result: "0x14d1120d7b160000" },
+        [TRONGRID]: () => {
+          throw new Error("TronGrid недоступен");
+        },
+        [PRICES]: { ethereum: { usd: 2000 }, tron: { usd: 0.34 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.totalValueUsd).toBe(3000);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["tron"]);
+    expect(snapshot.unavailableSources[0]!.title).toBe("Tron");
+  });
+
+  it("не спрашивает TronGrid, когда Адрес не задан", async () => {
+    const requests: string[] = [];
+
+    const snapshot = await buildSnapshot(
+      { evmAddress: config.evmAddress, networks: [], tronTokens: [usdt] },
+      tronTransport({ [TRONGRID]: notActivated }, requests),
+      noWait,
+    );
+
+    expect(requests).toEqual([]);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("кладёт цену по адресу контракта, отданному в исходном регистре", async () => {
+    const byContract: TokenAsset = {
+      ...usdt,
+      price: { kind: "contract", platform: "tron", contract: usdtContract },
+    };
+
+    const snapshot = await buildSnapshot(
+      { ...onlyTron, tronTokens: [byContract] },
+      tronTransport({
+        [`/v1/accounts/${ownerHex}`]: notActivated,
+        [usdtHex]: balanceOf(3_100_000n),
+        // CoinGecko возвращает ключ в исходном смешанном регистре, даже если
+        // спросить ловеркейсом: в base58 регистр значащий.
+        [PRICES]: { [usdtContract]: { usd: 0.999977 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings[0]!.priceUsd).toBe(0.999977);
+    expect(snapshot.unpricedAssets).toEqual([]);
+  });
+});
+
+describe("Solana", () => {
+  const SOLANA = "solana-rpc.publicnode.com";
+
+  /** Живой Адрес и его реальные токен-аккаунты: адреса сверены с чейном. */
+  const solanaAddress = "9WzDXwBbmkg8ZTbNMqUxvQRAyrZzDsGYdLVL9zYtAWWM";
+
+  const usdcMint = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v";
+  const usdtMint = "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB";
+  const usdcAta = "FGETo8T8wMcN2wCjav8VK6eh3dLk63evNDPxzLSJra8B";
+  const usdtAta = "TB5FCqbNsnuLQgEjUuPaT9qtVPTT4U1A8rvi7qzEj2M";
+
+  /** Держатель Актива Token-2022 и его аккаунт: тоже сверены с чейном. */
+  const pyusdOwner = "BWw2jAn6fs91T57YkhiS2P5271LZCQBhEKJSeE2Dv58m";
+  const pyusdMint = "2b1kV6DkPAnxd5ixfnxCpjxmKwqjjaYmCZfHsFu24GXo";
+  const pyusdAta = "5nqrVisRkVFzxqmyKA6gtVuJE4EXk7ubgRLw1z6MEkq6";
+  /** Тот же Актив, выведенный классической программой: валидный адрес, но чужой. */
+  const pyusdClassicAta = "7KfdP9ZZZRgvCBauNkyEYJFm6TkKrzJukdcym3RLfwn4";
+
+  const solanaUsdc: SolanaTokenAsset = {
+    key: `solana:${usdcMint}`,
+    symbol: "USDC",
+    decimals: 6,
+    stable: true,
+    price: { kind: "coin", id: "usd-coin" },
+    contract: usdcMint,
+    standard: "spl-token",
+  };
+
+  const solanaUsdt: SolanaTokenAsset = {
+    key: `solana:${usdtMint}`,
+    symbol: "USDT",
+    decimals: 6,
+    stable: true,
+    price: { kind: "coin", id: "tether" },
+    contract: usdtMint,
+    standard: "spl-token",
+  };
+
+  const pyusd: SolanaTokenAsset = {
+    key: `solana:${pyusdMint}`,
+    symbol: "PYUSD",
+    decimals: 6,
+    stable: true,
+    price: { kind: "coin", id: "paypal-usd" },
+    contract: pyusdMint,
+    standard: "spl-token-2022",
+  };
+
+  const onlySolana: Config = {
+    evmAddress: config.evmAddress,
+    networks: [],
+    solanaAddress,
+    solanaTokens: [solanaUsdc, solanaUsdt],
+  };
+
+  const solanaPrices = { solana: { usd: 105.37 }, "usd-coin": { usd: 1 }, tether: { usd: 1 } };
+
+  /** Токен-аккаунт в том виде, в каком его отдаёт encoding jsonParsed. */
+  function tokenAccount(
+    mint: string,
+    amount: string,
+    decimals: number,
+    fields: {
+      owner?: string;
+      program?: string;
+      type?: string;
+      extensions?: unknown[];
+    } = {},
+  ) {
+    return {
+      data: {
+        parsed: {
+          info: {
+            isNative: false,
+            mint,
+            owner: fields.owner ?? solanaAddress,
+            state: "initialized",
+            tokenAmount: {
+              amount,
+              decimals,
+              // uiAmount — это f64: именно его нельзя брать на пути количества.
+              uiAmount: Number(amount) / 10 ** decimals,
+              uiAmountString: String(Number(amount) / 10 ** decimals),
+            },
+            ...(fields.extensions === undefined ? {} : { extensions: fields.extensions }),
+          },
+          type: fields.type ?? "account",
+        },
+        program: fields.program ?? "spl-token",
+        space: 165,
+      },
+      executable: false,
+      // Рентный минимум токен-аккаунта. Это не Холдинг владельца в SOL.
+      lamports: 2_039_310,
+      owner: "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA",
+      space: 165,
+    };
+  }
+
+  /** Как узел отвечает на один вызов батча. */
+  type SolanaAnswer = (method: string, params: unknown[]) => unknown;
+
+  /** Узел: лампорты Адреса и карта «адрес токен-аккаунта → ответ». */
+  function node(lamports: number, accounts: Record<string, unknown> = {}): SolanaAnswer {
+    return (method, params) => {
+      if (method === "getBalance") {
+        return { result: { context: { slot: 442_729_768 }, value: lamports } };
+      }
+      if (method === "getMultipleAccounts") {
+        const addresses = params[0] as string[];
+        return {
+          result: {
+            context: { slot: 442_729_768 },
+            // Отсутствующий токен-аккаунт приходит null на своём месте.
+            value: addresses.map((address) => accounts[address] ?? null),
+          },
+        };
+      }
+      throw new Error(`Фейковый узел Solana не знает метода ${method}`);
+    };
+  }
+
+  /**
+   * Фейковый узел Solana. Вызовы приходят батчем — массивом на один адрес,
+   * поэтому ответ собирается по телу запроса; в `log` запрос попадает адресом
+   * вместе с методами батча и адресами, которые в нём спросили.
+   */
+  function solanaTransport(answer: SolanaAnswer, prices: unknown, log?: string[]): Transport {
+    return async (url, init) => {
+      if (url.includes(PRICES)) {
+        log?.push(url);
+        return prices;
+      }
+      const calls = JSON.parse(init!.body!) as { id: number; method: string; params: unknown[] }[];
+      log?.push(
+        `${url} ${calls.map((call) => `${call.method}(${JSON.stringify(call.params[0])})`).join(" ")}`,
+      );
+      return calls.map((call) => ({
+        jsonrpc: "2.0",
+        id: call.id,
+        ...(answer(call.method, call.params) as object),
+      }));
+    };
+  }
+
+  it("читает SOL и SPL-Активы фиксированного списка", async () => {
+    const snapshot = await buildSnapshot(
+      onlySolana,
+      solanaTransport(
+        node(2_500_000_000, {
+          [usdcAta]: tokenAccount(usdcMint, "1093243450", 6),
+          [usdtAta]: tokenAccount(usdtMint, "3100000", 6),
+        }),
+        solanaPrices,
+      ),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.asset.symbol)).toEqual([
+      "SOL",
+      "USDC",
+      "USDT",
+    ]);
+    expect(snapshot.holdings.map((holding) => holding.amount)).toEqual([
+      2_500_000_000n,
+      1_093_243_450n,
+      3_100_000n,
+    ]);
+    // Девять знаков у SOL и шесть у SPL: восемнадцать «как в EVM» завысили бы
+    // количество на девять порядков, а шесть — на три.
+    expect(snapshot.holdings.map((holding) => holding.asset.decimals)).toEqual([9, 6, 6]);
+    expect(snapshot.holdings[0]!.sourceKind).toBe("onchain");
+    expect(snapshot.holdings[0]!.address).toBe(solanaAddress);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("выводит адрес токен-аккаунта, а не перечисляет токен-аккаунты владельца", async () => {
+    const requests: string[] = [];
+
+    await buildSnapshot(
+      onlySolana,
+      solanaTransport(
+        node(1, {
+          [usdcAta]: tokenAccount(usdcMint, "1", 6),
+          [usdtAta]: tokenAccount(usdtMint, "1", 6),
+        }),
+        solanaPrices,
+        requests,
+      ),
+      noWait,
+    );
+
+    const rpc = requests.filter((url) => url.includes(SOLANA));
+    // Спрошены ровно выведенные адреса — те самые, что лежат на чейне.
+    expect(rpc[0]).toContain(JSON.stringify([usdcAta, usdtAta]));
+    // Перечисление узел блокирует, и при фиксированном списке оно не нужно.
+    expect(rpc.some((url) => url.includes("getTokenAccountsByOwner"))).toBe(false);
+    expect(rpc.some((url) => url.includes("getTokenAccountBalance"))).toBe(false);
+  });
+
+  it("спрашивает нативный остаток и токен-аккаунты одним запросом", async () => {
+    const requests: string[] = [];
+
+    await buildSnapshot(
+      onlySolana,
+      solanaTransport(
+        node(1, {
+          [usdcAta]: tokenAccount(usdcMint, "1", 6),
+          [usdtAta]: tokenAccount(usdtMint, "1", 6),
+        }),
+        solanaPrices,
+        requests,
+      ),
+      noWait,
+    );
+
+    const rpc = requests.filter((url) => url.includes(SOLANA));
+    // Один HTTP-запрос батчем: ответы приходят одним слотом, как мультиколл.
+    expect(rpc).toHaveLength(1);
+    expect(rpc[0]).toContain("getBalance");
+    expect(rpc[0]).toContain("getMultipleAccounts");
+  });
+
+  it("выводит адрес Актива Token-2022 его программой, а не классической", async () => {
+    const requests: string[] = [];
+
+    const snapshot = await buildSnapshot(
+      { ...onlySolana, solanaAddress: pyusdOwner, solanaTokens: [pyusd] },
+      solanaTransport(
+        node(0, {
+          [pyusdAta]: tokenAccount(pyusdMint, "7000000", 6, {
+            owner: pyusdOwner,
+            program: "spl-token-2022",
+          }),
+          // Классический вывод даёт валидный, но чужой адрес: узел ответил бы
+          // по нему value:null, и средства молча выпали бы из суммы.
+          [pyusdClassicAta]: null,
+        }),
+        { "paypal-usd": { usd: 1 } },
+        requests,
+      ),
+      noWait,
+    );
+
+    expect(requests[0]).toContain(pyusdAta);
+    expect(requests[0]).not.toContain(pyusdClassicAta);
+    expect(snapshot.holdings.map((holding) => holding.amount)).toEqual([7_000_000n]);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("считает отсутствующий токен-аккаунт нулём, а не недоступностью Источника", async () => {
+    const snapshot = await buildSnapshot(
+      onlySolana,
+      solanaTransport(
+        // USDC-аккаунта у владельца нет вовсе: узел отвечает успехом и null.
+        node(2_500_000_000, { [usdtAta]: tokenAccount(usdtMint, "3100000", 6) }),
+        solanaPrices,
+      ),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.asset.symbol)).toEqual(["SOL", "USDT"]);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("считает пустой Адрес нулём Холдингов и не делает Снимок неполным", async () => {
+    const snapshot = await buildSnapshot(
+      onlySolana,
+      solanaTransport(node(0), solanaPrices),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("не показывает Актив с нулевым остатком", async () => {
+    const snapshot = await buildSnapshot(
+      onlySolana,
+      solanaTransport(
+        node(0, {
+          [usdcAta]: tokenAccount(usdcMint, "0", 6),
+          [usdtAta]: tokenAccount(usdtMint, "3100000", 6),
+        }),
+        solanaPrices,
+      ),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.asset.symbol)).toEqual(["USDT"]);
+  });
+
+  it("берёт amount, а не uiAmount с плавающей точкой", async () => {
+    const snapshot = await buildSnapshot(
+      { ...onlySolana, solanaTokens: [solanaUsdt] },
+      solanaTransport(
+        // Живой ответ: amount "200000000000100" при uiAmount 200000000.0001.
+        node(0, { [usdtAta]: tokenAccount(usdtMint, "200000000000100", 6) }),
+        solanaPrices,
+      ),
+      noWait,
+    );
+
+    expect(snapshot.holdings[0]!.amount).toBe(200_000_000_000_100n);
+  });
+
+  it("не складывает ренту токен-аккаунтов с нативным остатком", async () => {
+    const snapshot = await buildSnapshot(
+      onlySolana,
+      solanaTransport(
+        // У каждого токен-аккаунта свои lamports: это рента, а не SOL владельца.
+        node(2_500_000_000, {
+          [usdcAta]: tokenAccount(usdcMint, "1093243450", 6),
+          [usdtAta]: tokenAccount(usdtMint, "3100000", 6),
+        }),
+        solanaPrices,
+      ),
+      noWait,
+    );
+
+    expect(snapshot.holdings[0]!.asset.symbol).toBe("SOL");
+    expect(snapshot.holdings[0]!.amount).toBe(2_500_000_000n);
+  });
+
+  it("не вычитает удержанную комиссию Token-2022 из остатка владельца", async () => {
+    const snapshot = await buildSnapshot(
+      { ...onlySolana, solanaAddress: pyusdOwner, solanaTokens: [pyusd] },
+      solanaTransport(
+        node(0, {
+          [pyusdAta]: tokenAccount(pyusdMint, "7000000", 6, {
+            owner: pyusdOwner,
+            program: "spl-token-2022",
+            extensions: [
+              { extension: "immutableOwner" },
+              // Удержанная комиссия лежит ВНЕ amount: в spl-token-2022 получателю
+              // кредитуется base.amount += amount - fee, а fee уходит отдельно
+              // в withheld_amount. Вычитание занижало бы Холдинг на неё.
+              { extension: "transferFeeAmount", state: { withheldAmount: 250_000 } },
+            ],
+          }),
+        }),
+        { "paypal-usd": { usd: 1 } },
+      ),
+      noWait,
+    );
+
+    expect(snapshot.holdings[0]!.amount).toBe(7_000_000n);
+  });
+
+  it("не выдаёт нечитаемый Адрес за пустой Адрес", async () => {
+    const snapshot = await buildSnapshot(
+      // В поле Solana попал EVM-Адрес: в base58 нет ни «0», ни «x».
+      { ...onlySolana, solanaAddress: config.evmAddress },
+      solanaTransport(node(0), solanaPrices),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["solana"]);
+  });
+
+  it("не выдаёт ошибку в теле успешного ответа за нулевой остаток", async () => {
+    const snapshot = await buildSnapshot(
+      onlySolana,
+      solanaTransport(
+        () => ({ error: { code: -32602, message: "Invalid param: Invalid" } }),
+        solanaPrices,
+      ),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources[0]!.reason).toContain("Invalid param");
+  });
+
+  it("не принимает токен-аккаунт, принадлежащий чужому Адресу", async () => {
+    const snapshot = await buildSnapshot(
+      { ...onlySolana, solanaTokens: [solanaUsdc] },
+      solanaTransport(
+        node(0, {
+          [usdcAta]: tokenAccount(usdcMint, "1093243450", 6, { owner: pyusdOwner }),
+        }),
+        solanaPrices,
+      ),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources[0]!.reason).toContain(pyusdOwner);
+  });
+
+  it("не принимает токен-аккаунт с чужим mint", async () => {
+    const snapshot = await buildSnapshot(
+      { ...onlySolana, solanaTokens: [solanaUsdc] },
+      solanaTransport(
+        node(0, { [usdcAta]: tokenAccount(usdtMint, "1093243450", 6) }),
+        solanaPrices,
+      ),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources[0]!.reason).toContain(usdtMint);
+  });
+
+  it("не принимает выпуск mint за остаток владельца", async () => {
+    const snapshot = await buildSnapshot(
+      // В конфигурацию попал сам mint: узел отвечает успехом, но это описание
+      // Актива с полем supply, а не токен-аккаунт.
+      { ...onlySolana, solanaTokens: [solanaUsdc] },
+      solanaTransport(
+        (method, params) =>
+          method === "getBalance"
+            ? { result: { context: { slot: 1 }, value: 0 } }
+            : {
+                result: {
+                  context: { slot: 1 },
+                  value: (params[0] as string[]).map(() => ({
+                    data: {
+                      parsed: {
+                        info: { decimals: 6, supply: "7959806016189666" },
+                        type: "mint",
+                      },
+                      program: "spl-token",
+                      space: 82,
+                    },
+                  })),
+                },
+              },
+        solanaPrices,
+      ),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources[0]!.reason).toContain("не токен-аккаунт");
+  });
+
+  it("не принимает Актив, у которого число знаков на чейне другое", async () => {
+    const snapshot = await buildSnapshot(
+      // Строка конфигурации перенесена из BSC, где у USDC восемнадцать знаков.
+      { ...onlySolana, solanaTokens: [{ ...solanaUsdc, decimals: 18 }] },
+      solanaTransport(
+        node(0, { [usdcAta]: tokenAccount(usdcMint, "1093243450", 6) }),
+        solanaPrices,
+      ),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources[0]!.reason).toContain("6 знаков");
+  });
+
+  it("не выдаёт непрочитанный Актив за нулевой остаток", async () => {
+    const snapshot = await buildSnapshot(
+      onlySolana,
+      solanaTransport(
+        (method, params) =>
+          method === "getBalance"
+            ? { result: { context: { slot: 1 }, value: 2_500_000_000 } }
+            : // Массив короче спрошенного: это не «аккаунтов нет», а непрочитанные
+              // Активы — null внутри массива и отсутствие элемента значат разное.
+              {
+                result: {
+                  context: { slot: 1 },
+                  value: (params[0] as string[]).slice(1).map(() => null),
+                },
+              },
+        solanaPrices,
+      ),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["solana"]);
+  });
+
+  describe("список длиннее предела узла", () => {
+    /** Одиннадцать Активов: узел принимает не больше десяти адресов за раз. */
+    const manyMints = [
+      "HjgmyLG3M5Bj5ZwcuDz9ycQ7NM5Q1V4nVAc4boocSsKk",
+      "GDXXLcJJagjDjmp65czcqFMv34aKB8FWksB8A6zJSe21",
+      "CHgZBcbVn1w9NxCURdKCrqHg6d3Ef3RgFA6BFeyP9s8T",
+      "BJM4Uk4iabwnEEecVgnfKCSm4Z78c6usw9FWn9krnJwR",
+      "HXNaLMRC3ccEWKhSWc4TiGSNCiWNKsP2ovf5YTWhbPmR",
+      "E71Msr53ifEpjD7QMftUcyWSnvLCpYdjRjtHUYtHF1X",
+      "DaMxT3zTLiZ75EsdZRkLTPKtez1Kob5C6g5h29NF3Shf",
+      "FU3oyRWRjmuyfB3rpMR2EpGfFqq6jatxmXiVwkGAGJEY",
+      "BcrkoQmHj7wounEQCTMEtCBzANtgJBxozeP3RBm6KSmK",
+      "DypPSCbWSregbXzj4StL9nCa61tgNG77trFHtstpZmRv",
+      "AgdcQmYa7ddzEbQfnCo98QsaX9J1XD8ELdryL37pncAM",
+    ];
+
+    const manyTokens: SolanaTokenAsset[] = manyMints.map((mint, index) => ({
+      key: `solana:${mint}`,
+      symbol: `T${index}`,
+      decimals: 6,
+      stable: false,
+      price: { kind: "unknown" },
+      contract: mint,
+      standard: "spl-token",
+    }));
+
+    const manyConfig: Config = { ...onlySolana, solanaTokens: manyTokens };
+
+    it("делит список на запросы по десять адресов", async () => {
+      const requests: string[] = [];
+
+      const snapshot = await buildSnapshot(
+        manyConfig,
+        solanaTransport(node(0), solanaPrices, requests),
+        noWait,
+      );
+
+      const rpc = requests.filter((url) => url.includes(SOLANA));
+      expect(rpc).toHaveLength(2);
+      // Одиннадцать адресов в одном getMultipleAccounts узел отвергает.
+      expect((rpc[0]!.match(/","/g) ?? []).length).toBe(9);
+      expect(snapshot.unavailableSources).toEqual([]);
+    });
+
+    it("роняет Источник целиком, когда отказал один из запросов", async () => {
+      let call = 0;
+
+      const snapshot = await buildSnapshot(
+        manyConfig,
+        solanaTransport(
+          (method, params) => {
+            if (method === "getMultipleAccounts") {
+              call += 1;
+              // Второй кусок отказал. Проглоченный, он молча вычел бы из суммы
+              // все свои Активы, а Снимок остался бы формально полным.
+              if (call % 2 === 0) {
+                throw new HttpError(
+                  "https://solana-rpc.publicnode.com",
+                  403,
+                  { jsonrpc: "2.0", error: { code: -32602, message: "Request blocked" } },
+                );
+              }
+            }
+            return node(2_500_000_000)(method, params);
+          },
+          solanaPrices,
+          undefined,
+        ),
+        noWait,
+      );
+
+      // SOL прочитан в первом же батче, но Источник всё равно недоступен.
+      expect(snapshot.holdings).toEqual([]);
+      expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["solana"]);
+    });
+  });
+
+  it("берёт стабильность Актива из конфигурации, а не из symbol", async () => {
+    const snapshot = await buildSnapshot(
+      // Тот же symbol USDC, но стабильным он владельцем не объявлен.
+      { ...onlySolana, solanaTokens: [{ ...solanaUsdc, stable: false }] },
+      solanaTransport(
+        node(0, { [usdcAta]: tokenAccount(usdcMint, "1093243450", 6) }),
+        solanaPrices,
+      ),
+      noWait,
+    );
+
+    expect(snapshot.holdings[0]!.asset.stable).toBe(false);
+  });
+
+  it("не отменяет остальные Источники, когда узел Solana недоступен", async () => {
+    const snapshot = await buildSnapshot(
+      { ...onlySolana, networks: [ethereum] },
+      async (url, init) => {
+        if (url.includes(PRICES)) {
+          return { ...solanaPrices, ethereum: { usd: 2000 } };
+        }
+        if (url.includes("ethereum-rpc")) {
+          return { result: "0x14d1120d7b160000" };
+        }
+        throw new HttpError(url, 503, undefined);
+      },
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.asset.symbol)).toEqual(["ETH"]);
+    expect(snapshot.totalValueUsd).toBe(3000);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["solana"]);
+  });
+
+  it("не спрашивает узел Solana, когда Адрес не задан", async () => {
+    const requests: string[] = [];
+
+    const snapshot = await buildSnapshot(
+      { evmAddress: config.evmAddress, networks: [], solanaTokens: [solanaUsdc] },
+      solanaTransport(node(0), solanaPrices, requests),
+      noWait,
+    );
+
+    expect(requests).toEqual([]);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+});
+
+describe("TON", () => {
+  /**
+   * Живой Адрес в трёх записях. EQ и UQ — это ОДИН и тот же Адрес: различается
+   * только флаг возврата, а сырая форма у них общая, и toncenter отвечает
+   * на все три одинаково.
+   */
+  const tonAddressEq = "EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2N";
+  const tonAddressUq = "UQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqEBI";
+  const tonAddressRaw = "0:83dfd552e63729b472fcbcc8c45ebcc6691702558b68ec7527e1ba403a0f31a8";
+
+  /** Адрес jetton-мастера USDT и адрес jetton-кошелька владельца: сверены с чейном. */
+  const usdtMaster = "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs";
+  const usdtMasterRaw = "0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe";
+  const usdtWallet = "0:BD6D74551CBB5D8D26B810E70B943F2934A84D58B79118B145D273530DF975DE";
+
+  const tonUsdt: TokenAsset = {
+    key: `ton:${usdtMasterRaw}`,
+    // Стабильность объявлена владельцем: на чейне symbol у этого Актива —
+    // «USD₮» с символом U+20AE, и по нему её не угадать.
+    symbol: "USDT",
+    decimals: 6,
+    stable: true,
+    price: { kind: "coin", id: "tether" },
+    contract: usdtMaster,
+  };
+
+  const onlyTon: Config = {
+    evmAddress: config.evmAddress,
+    networks: [],
+    tonAddress: tonAddressEq,
+    tonTokens: [tonUsdt],
+  };
+
+  const tonPrices = { "the-open-network": { usd: 2 }, tether: { usd: 1 } };
+
+  /** Состояние Адреса в том виде, в каком его отдаёт toncenter v3. */
+  function accountStates(balance: unknown, address: string = tonAddressRaw.toUpperCase()) {
+    // Неинициализированный Адрес приходит пустым списком, а не записью с нулём.
+    return balance === null
+      ? { accounts: [], address_book: {}, metadata: {} }
+      : { accounts: [{ address, balance, status: "active" }], address_book: {}, metadata: {} };
+  }
+
+  type WalletRow = { balance: unknown; owner?: string; jetton?: string };
+
+  /** Ответ про jetton-кошельки владельца вместе с метаданными мастера. */
+  function jettonWallets(rows: WalletRow[], decimals: unknown = "6") {
+    return {
+      jetton_wallets: rows.map((row) => ({
+        address: usdtWallet,
+        balance: row.balance,
+        owner: row.owner ?? tonAddressRaw.toUpperCase(),
+        jetton: row.jetton ?? usdtMasterRaw.toUpperCase(),
+      })),
+      address_book: {},
+      metadata:
+        decimals === undefined
+          ? {}
+          : {
+              [usdtMasterRaw.toUpperCase()]: {
+                is_indexed: true,
+                token_info: [
+                  {
+                    type: "jetton_masters",
+                    name: "Tether USD",
+                    symbol: "USD₮",
+                    extra: { decimals, uri: "https://tether.to/usdt-ton.json" },
+                  },
+                ],
+              },
+            },
+    };
+  }
+
+  it("читает TON и jetton-Активы фиксированного списка", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTon,
+      fakeTransport({
+        accountStates: accountStates("1592538879646426"),
+        "jetton/wallets": jettonWallets([{ balance: "45845070617049" }]),
+        [PRICES]: tonPrices,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.asset.symbol)).toEqual(["TON", "USDT"]);
+    expect(snapshot.holdings.map((holding) => holding.amount)).toEqual([
+      1_592_538_879_646_426n,
+      45_845_070_617_049n,
+    ]);
+    // Девять знаков у нативного TON и шесть у USDT: оба Актива живут в одном
+    // Источнике, и «знаки Сети» занизили бы USDT ровно в тысячу раз.
+    expect(snapshot.holdings.map((holding) => holding.asset.decimals)).toEqual([9, 6]);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("даёт Холдингу вид Источника «он-чейн» и отслеживаемый Адрес", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTon,
+      fakeTransport({
+        accountStates: accountStates("1000000000"),
+        "jetton/wallets": jettonWallets([]),
+        [PRICES]: tonPrices,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings[0]!.sourceId).toBe("ton");
+    expect(snapshot.holdings[0]!.sourceKind).toBe("onchain");
+    expect(snapshot.holdings[0]!.valueUsd).toBe(2);
+  });
+
+  it("приводит EQ- и UQ-запись одного Адреса к одному ключу агрегации", async () => {
+    const requests: string[] = [];
+    const routes = {
+      accountStates: accountStates("1000000000"),
+      "jetton/wallets": jettonWallets([]),
+      [PRICES]: tonPrices,
+    };
+
+    const bounceable = await buildSnapshot(onlyTon, fakeTransport(routes, requests), noWait);
+    const nonBounceable = await buildSnapshot(
+      { ...onlyTon, tonAddress: tonAddressUq },
+      fakeTransport(routes, requests),
+      noWait,
+    );
+
+    // Одна и та же запись Адреса: иначе один Холдинг разъехался бы на два.
+    expect(bounceable.holdings[0]!.address).toBe(tonAddressRaw);
+    expect(nonBounceable.holdings[0]!.address).toBe(tonAddressRaw);
+    // И спрошено тоже одно и то же, а не две разные строки.
+    expect(requests.filter((url) => url.includes(tonAddressEq))).toEqual([]);
+    expect(requests.filter((url) => url.includes(tonAddressUq))).toEqual([]);
+  });
+
+  it("спрашивает jetton по адресу мастера, а не перечисляет кошельки владельца", async () => {
+    const requests: string[] = [];
+
+    await buildSnapshot(
+      onlyTon,
+      fakeTransport(
+        {
+          accountStates: accountStates("0"),
+          "jetton/wallets": jettonWallets([{ balance: "45845070617049" }]),
+          [PRICES]: tonPrices,
+        },
+        requests,
+      ),
+      noWait,
+    );
+
+    const wallets = requests.find((url) => url.includes("jetton/wallets"))!;
+    const query = new URLSearchParams(wallets.slice(wallets.indexOf("?") + 1));
+    expect(query.get("owner_address")).toBe(tonAddressRaw);
+    // Фильтр по мастеру — это и есть фиксированный список Активов (ADR-0002):
+    // без него в Снимок затянуло бы всё, что кто-то прислал владельцу.
+    expect(query.get("jetton_address")).toBe(usdtMasterRaw);
+  });
+
+  it("берёт цену TON по идентификатору монеты, а не по её символу", async () => {
+    const requests: string[] = [];
+
+    const snapshot = await buildSnapshot(
+      onlyTon,
+      fakeTransport(
+        {
+          accountStates: accountStates("1500000000"),
+          "jetton/wallets": jettonWallets([]),
+          [PRICES]: tonPrices,
+        },
+        requests,
+      ),
+      noWait,
+    );
+
+    // У CoinGecko symbol этой монеты — «gram», а идентификатора «toncoin»
+    // не существует вовсе: сопоставление по символу промахнулось бы молча.
+    expect(requests.find((url) => url.includes(PRICES))).toContain("the-open-network");
+    expect(snapshot.holdings[0]!.valueUsd).toBe(3);
+    expect(snapshot.unpricedAssets).toEqual([]);
+  });
+
+  it("считает отсутствующий jetton-кошелёк нулём Холдингов, а не недоступностью Источника", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTon,
+      fakeTransport({
+        accountStates: accountStates("1000000000"),
+        // Владелец никогда не держал этот Актив: toncenter отвечает успехом
+        // с пустым списком, а не отказом.
+        "jetton/wallets": jettonWallets([]),
+        [PRICES]: tonPrices,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.asset.symbol)).toEqual(["TON"]);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("считает неинициализированный Адрес нулём Холдингов и не делает Снимок неполным", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTon,
+      fakeTransport({
+        // Пустой список accounts — это ноль, а не сбой: v3 отвечает так,
+        // в отличие от v2, где на том же Адресе приходит "0".
+        accountStates: accountStates(null),
+        "jetton/wallets": jettonWallets([]),
+        [PRICES]: tonPrices,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources).toEqual([]);
+    expect(snapshot.totalValueUsd).toBe(0);
+  });
+
+  it("не показывает Актив с нулевым остатком", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTon,
+      fakeTransport({
+        accountStates: accountStates("0"),
+        // Существующий jetton-кошелёк с нулём toncenter отдаёт наравне
+        // с остальными: на живом Адресе такой лежит среди ста семнадцати.
+        "jetton/wallets": jettonWallets([{ balance: "0" }]),
+        [PRICES]: tonPrices,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unpricedAssets).toEqual([]);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("сохраняет количество jetton'а без потери точности", async () => {
+    const tac: TokenAsset = {
+      key: "ton:0:0000000000000000000000000000000000000000000000000000000000000001",
+      symbol: "TAC",
+      decimals: 18,
+      stable: false,
+      price: { kind: "unknown" },
+      contract: "0:0000000000000000000000000000000000000000000000000000000000000001",
+    };
+
+    const snapshot = await buildSnapshot(
+      { ...onlyTon, tonTokens: [tac] },
+      fakeTransport({
+        accountStates: accountStates("0"),
+        "jetton/wallets": {
+          jetton_wallets: [
+            {
+              address: usdtWallet,
+              // Восемнадцать знаков: через Number количество стало бы мусором.
+              balance: "308403216170949690000000000",
+              owner: tonAddressRaw.toUpperCase(),
+              jetton: tac.contract.toUpperCase(),
+            },
+          ],
+          address_book: {},
+          metadata: {},
+        },
+        [PRICES]: tonPrices,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings[0]!.amount).toBe(308_403_216_170_949_690_000_000_000n);
+  });
+
+  it("берёт стабильность Актива из конфигурации, а не из его symbol", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTon,
+      fakeTransport({
+        accountStates: accountStates("0"),
+        // На чейне symbol — «USD₮» с символом U+20AE: проверка symbol === "USDT"
+        // тихо не сработала бы, и Актив разъехался бы с объявленной стабильностью.
+        "jetton/wallets": jettonWallets([{ balance: "45845070617049" }]),
+        [PRICES]: tonPrices,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings[0]!.asset.symbol).toBe("USDT");
+    expect(snapshot.holdings[0]!.asset.stable).toBe(true);
+  });
+
+  it("не роняет Источник, когда число знаков пришло числом, а не строкой", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTon,
+      fakeTransport({
+        accountStates: accountStates("0"),
+        // Одно и то же поле toncenter и tonapi отдают то строкой, то числом.
+        "jetton/wallets": jettonWallets([{ balance: "45845070617049" }], 6),
+        [PRICES]: tonPrices,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.amount)).toEqual([45_845_070_617_049n]);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("не роняет Источник из-за jetton'а, метаданных о котором нет", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTon,
+      fakeTransport({
+        accountStates: accountStates("0"),
+        "jetton/wallets": jettonWallets([{ balance: "45845070617049" }], undefined),
+        [PRICES]: tonPrices,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.amount)).toEqual([45_845_070_617_049n]);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("не принимает Актив, у которого число знаков на чейне другое", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTon,
+      fakeTransport({
+        accountStates: accountStates("0"),
+        // Девять вместо шести: молча это занизило бы USDT в тысячу раз.
+        "jetton/wallets": jettonWallets([{ balance: "45845070617049" }], "9"),
+        [PRICES]: tonPrices,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources[0]!.reason).toContain("9 знаков");
+  });
+
+  it("не принимает jetton-кошелёк, принадлежащий чужому Адресу", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTon,
+      fakeTransport({
+        accountStates: accountStates("0"),
+        "jetton/wallets": jettonWallets([
+          {
+            balance: "45845070617049",
+            owner: "0:9EE8E6653451D75816A2E55DC2CD8B1D3BAF32651D8631D31858EE8D275C188B",
+          },
+        ]),
+        [PRICES]: tonPrices,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["ton"]);
+  });
+
+  it("не принимает jetton-кошелёк чужого Актива", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTon,
+      fakeTransport({
+        accountStates: accountStates("0"),
+        "jetton/wallets": jettonWallets([
+          {
+            balance: "45845070617049",
+            jetton: "0:0000000000000000000000000000000000000000000000000000000000000001",
+          },
+        ]),
+        [PRICES]: tonPrices,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["ton"]);
+  });
+
+  it("не принимает нативный остаток, отданный про другой Адрес", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTon,
+      fakeTransport({
+        accountStates: accountStates(
+          "1592538879646426",
+          "0:9EE8E6653451D75816A2E55DC2CD8B1D3BAF32651D8631D31858EE8D275C188B",
+        ),
+        "jetton/wallets": jettonWallets([]),
+        [PRICES]: tonPrices,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["ton"]);
+  });
+
+  it("не принимает остаток, пришедший числом вместо строки", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTon,
+      fakeTransport({
+        // Так остаток отдаёт tonapi: разбор ответа округляет его раньше,
+        // чем читалка успевает что-то решить (ADR-0003).
+        accountStates: accountStates(1_592_538_879_646_426),
+        "jetton/wallets": jettonWallets([]),
+        [PRICES]: tonPrices,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources[0]!.reason).toContain("строкой");
+  });
+
+  it("не выдаёт непрочитанный Актив за нулевой остаток", async () => {
+    const snapshot = await buildSnapshot(
+      onlyTon,
+      fakeTransport({
+        accountStates: accountStates("1000000000"),
+        // Ответ без списка кошельков: это не «кошелька нет», а нечитаемый ответ.
+        "jetton/wallets": { address_book: {}, metadata: {} },
+        [PRICES]: tonPrices,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["ton"]);
+  });
+
+  it("не выдаёт опечатку в Адресе за пустой Адрес", async () => {
+    const requests: string[] = [];
+
+    const snapshot = await buildSnapshot(
+      { ...onlyTon, tonAddress: "EQCD39VS5jcptHL8vMjEXrzGaRcCVYto7HUn4bpAOg8xqB2M" },
+      fakeTransport(
+        {
+          accountStates: accountStates("1592538879646426"),
+          "jetton/wallets": jettonWallets([{ balance: "45845070617049" }]),
+          [PRICES]: tonPrices,
+        },
+        requests,
+      ),
+      noWait,
+    );
+
+    expect(requests).toEqual([]);
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources[0]!.reason).toContain("Контрольная сумма");
+  });
+
+  it("отвергает EVM-Адрес вместо тихого нуля", async () => {
+    const snapshot = await buildSnapshot(
+      { ...onlyTon, tonAddress: config.evmAddress },
+      fakeTransport({
+        accountStates: accountStates("1592538879646426"),
+        "jetton/wallets": jettonWallets([]),
+        [PRICES]: tonPrices,
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources[0]!.reason).toContain("не EVM-Сеть");
+  });
+
+  it("не отменяет остальные Источники, когда toncenter отвечает лимитом", async () => {
+    const snapshot = await buildSnapshot(
+      { ...onlyTon, networks: [ethereum] },
+      async (url) => {
+        if (url.includes(PRICES)) {
+          return { ...tonPrices, ethereum: { usd: 2000 } };
+        }
+        if (url.includes("ethereum-rpc")) {
+          return { result: "0x14d1120d7b160000" };
+        }
+        // Так выглядит недоступность toncenter: HTTP 429 с телом про лимит.
+        throw new HttpError(url, 429, { ok: false, result: "Ratelimit exceed", code: 429 });
+      },
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.asset.symbol)).toEqual(["ETH"]);
+    expect(snapshot.totalValueUsd).toBe(3000);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["ton"]);
+    expect(snapshot.unavailableSources[0]!.title).toBe("TON");
+  });
+
+  it("не спрашивает toncenter, когда Адрес не задан", async () => {
+    const requests: string[] = [];
+
+    const snapshot = await buildSnapshot(
+      { evmAddress: config.evmAddress, networks: [], tonTokens: [tonUsdt] },
+      fakeTransport({ [PRICES]: tonPrices }, requests),
+      noWait,
+    );
+
+    expect(requests).toEqual([]);
+    expect(snapshot.unavailableSources).toEqual([]);
   });
 });

@@ -1,5 +1,9 @@
 import { decodeFunctionResult, encodeFunctionData, parseAbi } from "viem";
+import { decodeBase58Check } from "./base58";
 import { toMinorUnits, toMinorUnitsFromText } from "./decimal";
+import type { Sleep } from "./retry";
+import { associatedTokenAddress, decodeSolanaAddress } from "./solanaAddress";
+import { tonRawAddress } from "./tonAddress";
 import type {
   Asset,
   Config,
@@ -7,6 +11,7 @@ import type {
   PriceRef,
   ReadContext,
   Reading,
+  SolanaTokenAsset,
   Source,
   TokenAsset,
 } from "./types";
@@ -188,6 +193,838 @@ function bitcoinSource(address: string): Source {
 
       // Пустой Адрес — успех с нулём Холдингов, а не недоступный Источник.
       return amount > 0n ? [{ asset: bitcoin, amount, address }] : [];
+    },
+  };
+}
+
+// ─────────── Tron ───────────
+
+const TRONGRID = "https://api.trongrid.io";
+
+/**
+ * Нативная монета Tron. Знаков шесть, а не восемнадцать «как у EVM-нативок»
+ * и не восемь «как у BTC»: минимальная единица называется сун, и сверка
+ * с независимым обозревателем на одном Адресе это подтверждает. Обе привычные
+ * ошибки тихие — количество просто уезжает на порядки, и никто не падает.
+ */
+const trx: Asset = {
+  key: "coin:tron",
+  symbol: "TRX",
+  decimals: 6,
+  stable: false,
+  price: { kind: "coin", id: "tron" },
+};
+
+/**
+ * Ритм запросов к TronGrid. Без ключа сервер отдаёт ровно один запрос
+ * в секунду, а при превышении не просто отвечает 429, но и суспендирует
+ * обслуживание на пять секунд. Источник делает по запросу на TRX и на каждый
+ * Актив, поэтому без разноса во времени он гарантированно упирался бы в лимит.
+ */
+const TRON_MIN_INTERVAL_MS = 1100;
+
+/** Срок суспензии, объявленный самим TronGrid в теле ответа 429, с запасом. */
+const TRON_SUSPENSION_MS = 5500;
+
+const TRON_RATE_LIMITED = 429;
+
+/** Пропускает запросы не чаще лимита TronGrid, отодвигая следующий от предыдущего. */
+type Paced = <T>(request: () => Promise<T>, sleep: Sleep) => Promise<T>;
+
+/**
+ * Состояние ритма живёт в Источнике, а не в отдельном чтении: повторная
+ * попытка после 429 начинается с нового вызова read, и без общего состояния
+ * она била бы в TronGrid прямо посреди суспензии — все попытки сгорали бы
+ * за секунду, а Источник объявлялся бы недоступным на ровном месте.
+ */
+function tronPacer(): Paced {
+  let nextAllowedAtMs = 0;
+
+  return async <T>(request: () => Promise<T>, sleep: Sleep): Promise<T> => {
+    const waitMs = nextAllowedAtMs - Date.now();
+    if (waitMs > 0) {
+      await sleep(waitMs);
+    }
+    try {
+      const result = await request();
+      nextAllowedAtMs = Date.now() + TRON_MIN_INTERVAL_MS;
+      return result;
+    } catch (cause) {
+      // Лимит опознаётся по форме ошибки транспорта, а не по классу и не по телу:
+      // заголовков ratelimit TronGrid не шлёт вовсе, а тело 429 — это {"Error": ...},
+      // непохожее ни на один его обычный ответ.
+      const suspended = isTransportError(cause) && cause.status === TRON_RATE_LIMITED;
+      nextAllowedAtMs = Date.now() + (suspended ? TRON_SUSPENSION_MS : TRON_MIN_INTERVAL_MS);
+      throw cause;
+    }
+  };
+}
+
+/**
+ * Адрес Tron в виде двадцати одного байта: префикс 41 и двадцать байт Адреса.
+ * API принимает и base58, и такой hex и отвечает на них одинаково.
+ *
+ * Форма 0x... отвергается здесь и явно. TronGrid её принимает и отдаёт
+ * HTTP 200 с пустым состоянием — то есть молчаливый ноль вместо ошибки.
+ * Подставить её проще всего: в конфигурации уже лежит evmAddress ровно в этом
+ * виде, да и сам TronGrid отдаёт получателей переводов именно так.
+ */
+function tronAddressHex(address: string): string {
+  const text = address.trim();
+
+  if (/^0x[0-9a-fA-F]{40}$/.test(text)) {
+    throw new Error(
+      `Адрес Tron записан в форме 0x: ${text}. TronGrid принимает её и отвечает пустым ` +
+        `состоянием, из-за чего средства выглядят как отсутствующие. Впишите Адрес ` +
+        `в base58 (T...) либо в hex с префиксом 41`,
+    );
+  }
+
+  // Регистр hex незначащий, в отличие от base58: здесь приведение безопасно.
+  if (/^41[0-9a-fA-F]{40}$/.test(text)) {
+    return text.toLowerCase();
+  }
+
+  const payload = decodeBase58Check(text);
+  if (payload.length !== 21 || payload[0] !== 0x41) {
+    throw new Error(`Адрес Tron должен начинаться с байта 41 и занимать 21 байт: ${text}`);
+  }
+  return Array.from(payload, (byte) => byte.toString(16).padStart(2, "0")).join("");
+}
+
+/**
+ * Целое число сун из поля ответа.
+ *
+ * Отсутствующее поле — ровно ноль и ничего больше: ключ balance пропадает
+ * из объекта целиком, когда свободного TRX нет, и уронить из-за этого Источник
+ * значило бы потерять весь TRC20 такого Адреса.
+ *
+ * Значение приходит некавыченным числом JSON, поэтому разбор ответа округляет
+ * его раньше, чем код успевает что-то решить. Точный диапазон кончается
+ * на 2^53 сун — около девяти миллиардов TRX; за этим потолком значение
+ * не считается вовсе, а не проходит молча искажённым.
+ */
+function sun(value: unknown, field: string): bigint {
+  if (value === undefined || value === null) {
+    return 0n;
+  }
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`TronGrid отдал ${field} не целым неотрицательным числом сун: ${String(value)}`);
+  }
+  return BigInt(value);
+}
+
+/** Сумма одноимённых полей по списку корзин: отсутствующий список — ноль. */
+function sunOfList(list: unknown, field: string, name: string): bigint {
+  if (list === undefined || list === null) {
+    return 0n;
+  }
+  if (!Array.isArray(list)) {
+    throw new Error(`TronGrid отдал ${name} не списком: ответ не похож на состояние Адреса`);
+  }
+  let total = 0n;
+  for (const entry of list) {
+    total += sun((entry as Record<string, unknown> | null)?.[field], `${name}.${field}`);
+  }
+  return total;
+}
+
+/** Корзина устаревшего стейка: одиночная у энергии и списком у пропускной способности. */
+function sunOfFrozen(value: unknown, name: string): bigint {
+  if (Array.isArray(value)) {
+    return sunOfList(value, "frozen_balance", name);
+  }
+  if (value === undefined || value === null) {
+    return 0n;
+  }
+  return sun((value as { frozen_balance?: unknown }).frozen_balance, `${name}.frozen_balance`);
+}
+
+type TronAccountResource = {
+  delegated_frozenV2_balance_for_energy?: unknown;
+  delegated_frozen_balance_for_energy?: unknown;
+  frozen_balance_for_energy?: unknown;
+};
+
+type TronAccount = {
+  balance?: unknown;
+  frozenV2?: unknown;
+  unfrozenV2?: unknown;
+  frozen?: unknown;
+  delegated_frozenV2_balance_for_bandwidth?: unknown;
+  delegated_frozen_balance_for_bandwidth?: unknown;
+  account_resource?: TronAccountResource;
+};
+
+/**
+ * Весь TRX Адреса, а не только свободный остаток.
+ *
+ * Застейканный TRX (frozenV2), делегированный другому Адресу и расстейкиваемый
+ * в ожидании срока (unfrozenV2) лежат в отдельных корзинах и в balance
+ * не входят — проверено живым Адресом, где balance 291 тысяча TRX при одном
+ * только делегированном стейке в 1.2 миллиона. Прочитать один balance значит
+ * занизить сумму молча: это ровно тот случай, который ADR-0004 разобрал
+ * на Lighter, и решается он так же — деньги принадлежат владельцу и лежат
+ * в Источнике, значит это Холдинг.
+ *
+ * Устаревшие корзины стейка 1.0 считаются по той же схеме: новых таких
+ * стейков не бывает, но старые на Адресе остаются и деньгами быть не перестали.
+ *
+ * acquired_delegated_* не считается сознательно: это чужой стейк,
+ * делегированный владельцу, а не его средства.
+ */
+function tronTrxAmount(account: TronAccount): bigint {
+  const resource = account.account_resource;
+  return (
+    sun(account.balance, "balance") +
+    sunOfList(account.frozenV2, "amount", "frozenV2") +
+    sunOfList(account.unfrozenV2, "unfreeze_amount", "unfrozenV2") +
+    sun(
+      account.delegated_frozenV2_balance_for_bandwidth,
+      "delegated_frozenV2_balance_for_bandwidth",
+    ) +
+    sun(
+      resource?.delegated_frozenV2_balance_for_energy,
+      "account_resource.delegated_frozenV2_balance_for_energy",
+    ) +
+    sunOfFrozen(account.frozen, "frozen") +
+    sunOfFrozen(resource?.frozen_balance_for_energy, "account_resource.frozen_balance_for_energy") +
+    sun(account.delegated_frozen_balance_for_bandwidth, "delegated_frozen_balance_for_bandwidth") +
+    sun(
+      resource?.delegated_frozen_balance_for_energy,
+      "account_resource.delegated_frozen_balance_for_energy",
+    )
+  );
+}
+
+/** Ответ triggerconstantcontract: неудача приходит со статусом 200 и без constant_result. */
+type TronConstantCall = {
+  result?: { result?: unknown; code?: unknown; message?: unknown };
+  constant_result?: unknown;
+};
+
+/**
+ * Остаток TRC20 — вызовом balanceOf на самом контракте, а не разбором массива
+ * trc20 из состояния Адреса. Массива может не быть вовсе: Адрес без активации
+ * отдаёт пустое состояние, но реальные TRC20 при этом держит, и чтение
+ * из массива занизило бы сумму на весь остаток при формально полном Снимке.
+ * Значения совпадают там, где массив есть, — сверено на двух Адресах.
+ */
+async function tronTokenAmount(
+  ownerHex: string,
+  token: TokenAsset,
+  context: ReadContext,
+  paced: Paced,
+): Promise<bigint> {
+  const contractHex = tronAddressHex(token.contract);
+
+  const response = (await paced(
+    () =>
+      context.transport(`${TRONGRID}/wallet/triggerconstantcontract`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          owner_address: ownerHex,
+          contract_address: contractHex,
+          function_selector: "balanceOf(address)",
+          // Двадцать байт Адреса без префикса 41, дополненные слева до тридцати двух.
+          parameter: ownerHex.slice(2).padStart(64, "0"),
+        }),
+        signal: context.signal,
+      }),
+    context.sleep,
+  )) as TronConstantCall;
+
+  const word = Array.isArray(response.constant_result) ? response.constant_result[0] : undefined;
+  // Неудачный вызов приходит успешным статусом и телом с кодом ошибки. Счесть
+  // его нулевым остатком значило бы занизить сумму при формально полном Снимке —
+  // а 429 посреди списка Активов выглядел бы точно так же.
+  // Успешность вызова и длина слова проверяются отдельно: revert с текстовой
+  // причиной и любой не-uint256 возврат приходят статусом 200 и превратились бы
+  // в астрономический фантомный Холдинг вместо честного отказа Источника.
+  if (response.result?.result !== true) {
+    throw new Error(
+      `TronGrid отклонил чтение ${token.symbol}: ${String(response.result?.code ?? "без кода")} ${String(response.result?.message ?? "")}`.trim(),
+    );
+  }
+  if (typeof word !== "string" || !/^[0-9a-fA-F]{64}$/.test(word)) {
+    throw new Error(
+      `TronGrid отдал остаток ${token.symbol} не 256-битным словом: ${String(word).slice(0, 24)}`,
+    );
+  }
+  // Целое из шестнадцатеричного слова: это уже минимальные единицы, и число
+  // с плавающей точкой на пути количества запрещено (ADR-0003).
+  return BigInt(`0x${word}`);
+}
+
+/**
+ * Средства владельца в Tron: TRX плюс TRC20 фиксированного списка (ADR-0002).
+ *
+ * Состав Активов задаёт конфигурация, а не ответ узла. Массив trc20 отдаёт всё,
+ * что когда-либо коснулось Адреса, — у проверенных Адресов там сотни и тысячи
+ * записей, включая нарисованные для фишинга балансы со скопированными symbol.
+ * Оценивать их по symbol значит подставлять чужую цену чужой монете.
+ */
+function tronSource(address: string, tokens: TokenAsset[]): Source {
+  const paced = tronPacer();
+
+  return {
+    id: "tron",
+    title: "Tron",
+    kind: "onchain",
+    read: async (context): Promise<Reading[]> => {
+      // Опечатка в Адресе и форма 0x отсекаются до запроса: TronGrid отвечает
+      // на 0x-форму успехом с пустым состоянием, и Снимок объявил бы себя
+      // полным с нулём вместо всех средств владельца.
+      const ownerHex = tronAddressHex(address);
+
+      const response = (await paced(
+        () => context.transport(`${TRONGRID}/v1/accounts/${ownerHex}`, { signal: context.signal }),
+        context.sleep,
+      )) as { data?: unknown };
+
+      if (!Array.isArray(response.data)) {
+        throw new Error("TronGrid не отдал состояние Адреса: в ответе нет data");
+      }
+
+      const readings: Reading[] = [];
+
+      /**
+       * Пустое состояние — это Адрес без активации, и TRX на нём ровно ноль:
+       * приход TRX и есть активация. Но TRC20 такой Адрес держать может,
+       * поэтому ответ на этом не заканчивается — иначе честный «успех с нулём»
+       * занизил бы сумму на весь остаток TRC20.
+       */
+      const account = response.data[0] as TronAccount | undefined;
+      const trxAmount = account === undefined ? 0n : tronTrxAmount(account);
+      // Актив с нулевым остатком в Снимок не попадает.
+      if (trxAmount > 0n) {
+        readings.push({ asset: trx, amount: trxAmount, address });
+      }
+
+      for (const token of tokens) {
+        const amount = await tronTokenAmount(ownerHex, token, context, paced);
+        if (amount > 0n) {
+          readings.push({ asset: token, amount, address });
+        }
+      }
+
+      return readings;
+    },
+  };
+}
+
+// ─────────── Solana ───────────
+
+const SOLANA_RPC = "https://solana-rpc.publicnode.com";
+
+/**
+ * Предел publicnode: одиннадцать адресов в getMultipleAccounts уже дают
+ * HTTP 403 «Request blocked». Это ограничение узла, а не Solana — штатный
+ * предел равен ста.
+ */
+const SOLANA_MAX_ACCOUNTS = 10;
+
+/**
+ * Нативная монета Solana. Знаков девять, а не восемнадцать «как у EVM-нативок»
+ * и не шесть «как у USDC»: минимальная единица называется лампорт. Обе привычные
+ * ошибки тихие — количество просто уезжает на порядки, и никто не падает.
+ *
+ * Читается только остаток самого аккаунта. Делегированный SOL лежит
+ * в отдельных stake-аккаунтах, найти которые без индексирующих методов нельзя
+ * (getProgramAccounts публичный узел блокирует так же, как перечисление
+ * токен-аккаунтов), — если у владельца есть стейк, эта часть в сумму не войдёт.
+ */
+const sol: Asset = {
+  key: "coin:solana",
+  symbol: "SOL",
+  decimals: 9,
+  stable: false,
+  price: { kind: "coin", id: "solana" },
+};
+
+type SolanaCall = { method: string; params: unknown[] };
+
+type SolanaResponse = { id?: unknown; result?: unknown; error?: { message?: unknown } };
+
+/**
+ * Батч JSON-RPC массивом: узел отвечает на все вызовы разом и одним слотом,
+ * поэтому нативный остаток и токен-аккаунты читаются на одном состоянии
+ * чейна — как мультиколл в EVM.
+ *
+ * Ошибка приходит со статусом 200 и полем error в теле, а не отказом
+ * транспорта: на опечатку в Адресе узел отвечает
+ * {"error":{"code":-32602,"message":"Invalid param: Invalid"}} и HTTP 200.
+ * Читалка обязана смотреть на error сама, иначе result окажется undefined
+ * и нечитаемый Адрес молча превратится в ноль Холдингов при полном Снимке.
+ */
+async function solanaRpc(calls: SolanaCall[], context: ReadContext): Promise<unknown[]> {
+  const response = await context.transport(SOLANA_RPC, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(calls.map((call, id) => ({ jsonrpc: "2.0", id, ...call }))),
+    signal: context.signal,
+  });
+
+  // Отказ по батчу целиком приходит одиночным объектом без id — так узел
+  // отвечает, например, на два getMultipleAccounts в одном батче.
+  if (!Array.isArray(response)) {
+    const message = (response as SolanaResponse | null)?.error?.message;
+    throw new Error(
+      `Узел Solana отклонил запрос: ${typeof message === "string" ? message : "ответ не является массивом"}`,
+    );
+  }
+
+  // Порядок ответов в батче не гарантирован — связь идёт по id.
+  const byId = new Map<unknown, SolanaResponse>();
+  for (const entry of response as SolanaResponse[]) {
+    byId.set(entry?.id, entry);
+  }
+
+  return calls.map((call, id) => {
+    const entry = byId.get(id);
+    if (entry === undefined) {
+      throw new Error(`Узел Solana не ответил на ${call.method}`);
+    }
+    if (entry.error !== undefined && entry.error !== null) {
+      throw new Error(
+        `Узел Solana не ответил на ${call.method}: ${String(entry.error.message ?? "ошибка без описания")}`,
+      );
+    }
+    if (typeof entry.result !== "object" || entry.result === null) {
+      throw new Error(`Узел Solana не отдал result на ${call.method}`);
+    }
+    return entry.result;
+  });
+}
+
+/**
+ * Остаток аккаунта в лампортах.
+ *
+ * Значение приходит некавыченным числом JSON, поэтому разбор ответа округляет
+ * его раньше, чем код успевает что-то решить. Точный диапазон кончается
+ * на 2^53 лампортов — около девяти миллионов SOL; за этим потолком значение
+ * не считается вовсе, а не проходит молча искажённым (ADR-0003).
+ */
+function solanaLamports(result: unknown): bigint {
+  const value = (result as { value?: unknown }).value;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+    throw new Error(
+      `Узел Solana отдал остаток SOL не целым неотрицательным числом лампортов: ${String(value)}`,
+    );
+  }
+  return BigInt(value);
+}
+
+/**
+ * Список аккаунтов из ответа getMultipleAccounts, ровно той же длины, что
+ * и спрошенный список адресов.
+ *
+ * null внутри массива означает «токен-аккаунта нет» — это ноль Холдингов.
+ * Короткий массив означает совсем другое: часть Активов не прочитана. Смешать
+ * эти два случая значит выдать непрочитанный Актив за нулевой.
+ */
+function solanaAccounts(result: unknown, expected: number): unknown[] {
+  const value = (result as { value?: unknown }).value;
+  if (!Array.isArray(value) || value.length !== expected) {
+    throw new Error(
+      `Узел Solana отдал ${Array.isArray(value) ? String(value.length) : "не список"} записей вместо ${expected}`,
+    );
+  }
+  return value;
+}
+
+function solanaAccountsCall(addresses: string[]): SolanaCall {
+  // jsonParsed отдаёт tokenAmount.amount строкой минимальных единиц: base64
+  // потребовал бы разбирать сырые 165 байт руками, а getTokenAccountBalance
+  // публичный узел блокирует как индексирующий запрос.
+  return { method: "getMultipleAccounts", params: [addresses, { encoding: "jsonParsed" }] };
+}
+
+type SolanaTokenAccount = {
+  data?: {
+    program?: unknown;
+    parsed?: { type?: unknown; info?: Record<string, unknown> };
+  };
+};
+
+/**
+ * Остаток SPL-Актива по ответу его ассоциированного токен-аккаунта.
+ *
+ * Ответ самопроверяем: он несёт owner и mint, и сверка их с тем, что мы
+ * спрашивали, ловит и опечатку в конфигурации, и ошибку вывода адреса. Без неё
+ * неверно выведенный адрес, случайно попавший в чужой существующий
+ * токен-аккаунт, влил бы в Портфель чужой остаток.
+ */
+function solanaTokenAmount(
+  entry: unknown,
+  owner: string,
+  token: SolanaTokenAsset,
+  ata: string,
+): bigint {
+  // Токен-аккаунта нет: владелец никогда не держал Актив либо счёт закрыт.
+  // Это успех с нулём Холдингов, а не недоступность Источника.
+  if (entry === null || entry === undefined) {
+    return 0n;
+  }
+
+  const data = (entry as SolanaTokenAccount).data;
+  const parsed = data?.parsed;
+  const info = parsed?.info;
+  if (info === undefined) {
+    throw new Error(`Узел Solana отдал по адресу ${ata} аккаунт без разобранного содержимого`);
+  }
+
+  // Стандарт токена — это и второй seed вывода адреса, и программа-владелец
+  // аккаунта. Расхождение означает, что прочитан не тот аккаунт.
+  if (data?.program !== token.standard) {
+    throw new Error(
+      `Аккаунт ${ata} принадлежит программе ${String(data?.program)}, а Актив ${token.symbol} объявлен как ${token.standard}`,
+    );
+  }
+  // Сам mint отвечает успехом с type «mint» и полем supply вместо tokenAmount:
+  // код, берущий первое похожее на количество число, получил бы весь выпуск.
+  if (parsed?.type !== "account") {
+    throw new Error(
+      `Адрес ${ata} — это не токен-аккаунт, а ${String(parsed?.type)}: в конфигурации Актива ${token.symbol} что-то не то`,
+    );
+  }
+  if (info.owner !== owner) {
+    throw new Error(
+      `Токен-аккаунт ${ata} принадлежит Адресу ${String(info.owner)}, а не ${owner}`,
+    );
+  }
+  if (info.mint !== token.contract) {
+    throw new Error(
+      `Токен-аккаунт ${ata} держит mint ${String(info.mint)}, а не ${token.contract}`,
+    );
+  }
+
+  const tokenAmount = info.tokenAmount as { amount?: unknown; decimals?: unknown } | undefined;
+  // Число знаков объявлено и на чейне: расхождение с конфигурацией — это
+  // ровно та ошибка, при которой количество уезжает на порядки без сбоя.
+  if (tokenAmount?.decimals !== token.decimals) {
+    throw new Error(
+      `У Актива ${token.symbol} на чейне ${String(tokenAmount?.decimals)} знаков, а в конфигурации ${token.decimals}`,
+    );
+  }
+  // Берётся amount, а не uiAmount: uiAmount — число с плавающей точкой,
+  // а плавающая точка на пути количества запрещена (ADR-0003).
+  if (typeof tokenAmount.amount !== "string" || !/^\d+$/.test(tokenAmount.amount)) {
+    throw new Error(`Узел Solana отдал остаток Актива ${token.symbol} не целым числом строкой`);
+  }
+
+  // Удержанная комиссия Token-2022 из вычета исключена намеренно: в исходнике
+  // spl-token-2022 получателю кредитуется base.amount += amount - fee, а fee
+  // кладётся ОТДЕЛЬНО в withheld_amount расширения. Величины непересекающиеся,
+  // и вычитание занижало бы Холдинг ровно на накопленную комиссию.
+  return BigInt(tokenAmount.amount);
+}
+
+/**
+ * Средства владельца в Solana: SOL плюс SPL-Активы фиксированного списка
+ * (ADR-0002).
+ *
+ * Перечисление токен-аккаунтов не используется: публичный узел блокирует его
+ * вместе со всем классом индексирующих запросов, а при фиксированном списке
+ * оно и не нужно — адрес токен-аккаунта выводится из Адреса владельца и mint.
+ *
+ * Лампорты самих токен-аккаунтов в сумму не идут: это рентный минимум аккаунта
+ * (около 0.002 SOL на каждый), а не Холдинг владельца в SOL. Сложить их
+ * с нативным остатком значило бы добавить фантомный SOL пропорционально числу
+ * Активов в списке.
+ */
+function solanaSource(address: string, tokens: SolanaTokenAsset[]): Source {
+  return {
+    id: "solana",
+    title: "Solana",
+    kind: "onchain",
+    read: async (context): Promise<Reading[]> => {
+      // Опечатка отсекается до запроса: на неразбираемый Адрес узел отвечает
+      // статусом 200 с ошибкой в теле, а не отказом транспорта.
+      decodeSolanaAddress(address, "Адрес в Solana");
+
+      const atas = tokens.map((token) =>
+        associatedTokenAddress(address, token.contract, token.standard),
+      );
+
+      // Нативный остаток едет в одном батче с первой десяткой токен-аккаунтов:
+      // оба ответа приходят одним слотом.
+      const head = atas.slice(0, SOLANA_MAX_ACCOUNTS);
+      const first = await solanaRpc(
+        [
+          { method: "getBalance", params: [address] },
+          ...(head.length > 0 ? [solanaAccountsCall(head)] : []),
+        ],
+        context,
+      );
+
+      const entries: unknown[] = head.length > 0 ? solanaAccounts(first[1], head.length) : [];
+
+      // Остальные десятки — отдельными запросами: узел разрешает ровно один
+      // getMultipleAccounts на батч и не больше десяти адресов в нём. Отказ
+      // любого куска роняет Источник целиком и сюда не перехватывается:
+      // проглоченный, он молча вычел бы из суммы все Активы своего куска,
+      // а Снимок остался бы формально полным.
+      for (let from = SOLANA_MAX_ACCOUNTS; from < atas.length; from += SOLANA_MAX_ACCOUNTS) {
+        const chunk = atas.slice(from, from + SOLANA_MAX_ACCOUNTS);
+        const [accounts] = await solanaRpc([solanaAccountsCall(chunk)], context);
+        entries.push(...solanaAccounts(accounts, chunk.length));
+      }
+
+      const readings: Reading[] = [];
+
+      const nativeAmount = solanaLamports(first[0]);
+      // Актив с нулевым остатком в Снимок не попадает. Пустой Адрес отвечает
+      // нулём при HTTP 200 — это успех, а не недоступный Источник.
+      if (nativeAmount > 0n) {
+        readings.push({ asset: sol, amount: nativeAmount, address });
+      }
+
+      tokens.forEach((token, index) => {
+        const amount = solanaTokenAmount(entries[index], address, token, atas[index]!);
+        if (amount > 0n) {
+          readings.push({ asset: token, amount, address });
+        }
+      });
+
+      return readings;
+    },
+  };
+}
+
+// ─────────── TON ───────────
+
+const TONCENTER = "https://toncenter.com/api/v3";
+
+/**
+ * Нативная монета TON. Знаков девять, а не шесть «как у USDT на TON» и не
+ * восемнадцать «как у EVM-нативок»: минимальная единица называется нанотон.
+ * Подтверждено не памятью, а живым чейном: к стандартному переводу USDT
+ * прикреплено 49737464 минимальных единиц — при девяти знаках это 0,0497 TON,
+ * канонический forward-amount, а при шести получилось бы 49,7 TON на каждый
+ * перевод. Обе привычные ошибки тихие: количество просто уезжает на порядки.
+ *
+ * Идентификатор цены — the-open-network, и он взят не по symbol: у CoinGecko
+ * symbol этой монеты «gram», а идентификатора «toncoin» не существует вовсе.
+ */
+const ton: Asset = {
+  key: "coin:the-open-network",
+  symbol: "TON",
+  decimals: 9,
+  stable: false,
+  price: { kind: "coin", id: "the-open-network" },
+};
+
+type TonAccountState = { address?: unknown; balance?: unknown };
+
+type TonJettonWallet = { address?: unknown; balance?: unknown; owner?: unknown; jetton?: unknown };
+
+/**
+ * Целое число минимальных единиц из строки ответа toncenter.
+ *
+ * Оба остатка — и нативный, и jetton — приходят десятичной строкой, и это
+ * главная причина брать toncenter, а не tonapi: у последнего нативный остаток
+ * приходит некавыченным числом JSON, то есть уже округлённым разбором ответа
+ * (ADR-0003). Разбор здесь строковый: Number и parseInt на пути количества
+ * запрещены.
+ */
+function tonUnits(value: unknown, what: string): bigint {
+  if (typeof value !== "string" || !/^\d+$/.test(value)) {
+    throw new Error(`toncenter отдал ${what} не целым неотрицательным числом строкой: ${String(value)}`);
+  }
+  return BigInt(value);
+}
+
+/** Сырые адреса toncenter отдаёт в верхнем регистре — сравнение регистронезависимо. */
+function sameTonAddress(left: unknown, right: string): boolean {
+  return typeof left === "string" && left.toLowerCase() === right;
+}
+
+async function tonGet(path: string, query: Record<string, string>, context: ReadContext) {
+  const search = new URLSearchParams(query).toString();
+  return context.transport(`${TONCENTER}/${path}?${search}`, { signal: context.signal });
+}
+
+/**
+ * Нативный остаток Адреса.
+ *
+ * Пустой список accounts — это НЕ отказ и не отсутствие ответа: так toncenter
+ * v3 отвечает про неинициализированный Адрес, то есть про ноль Холдингов
+ * с HTTP 200. Отличие от v2 существенное и смешивать версии в одной читалке
+ * нельзя: там тот же Адрес отдаёт "0" всегда, и код, переведённый с v2 на v3
+ * без оглядки, читал бы balance у undefined.
+ */
+async function tonNativeAmount(raw: string, context: ReadContext): Promise<bigint> {
+  const response = (await tonGet("accountStates", { address: raw }, context)) as {
+    accounts?: unknown;
+  };
+  const accounts = response.accounts;
+  if (!Array.isArray(accounts)) {
+    throw new Error("toncenter отдал состояние Адреса в TON не списком");
+  }
+  if (accounts.length === 0) {
+    return 0n;
+  }
+
+  const account = accounts[0] as TonAccountState;
+  // Ответ самопроверяем: он несёт Адрес, о котором рассказывает. Расхождение
+  // означает, что прочитан не тот Адрес, а не что средств нет.
+  if (!sameTonAddress(account.address, raw)) {
+    throw new Error(`toncenter отдал состояние Адреса ${String(account.address)}, а не ${raw}`);
+  }
+  return tonUnits(account.balance, "нативный остаток TON");
+}
+
+/**
+ * Объявленное на чейне число знаков jetton-Актива, если toncenter его знает.
+ *
+ * Число знаков берётся из конфигурации, а сюда смотрят только чтобы поймать
+ * расхождение: у USDT на TON их шесть, у самого TON девять, и оба Актива живут
+ * в ОДНОМ Источнике — взять «знаки Сети» значит занизить USDT ровно в тысячу
+ * раз без единой ошибки. Приходит значение то строкой, то числом, поэтому
+ * принимаются обе записи, а неизвестное — пропускается: у неиндексированного
+ * jetton'а метаданных нет вовсе, и ронять из-за этого Источник нечестно.
+ */
+function tonDeclaredDecimals(metadata: unknown, master: string): number | undefined {
+  if (typeof metadata !== "object" || metadata === null) {
+    return undefined;
+  }
+  const entry = Object.entries(metadata as Record<string, unknown>).find(([key]) =>
+    sameTonAddress(key, master),
+  );
+  const infos = (entry?.[1] as { token_info?: unknown } | undefined)?.token_info;
+  if (!Array.isArray(infos)) {
+    return undefined;
+  }
+  for (const info of infos as { type?: unknown; extra?: { decimals?: unknown } }[]) {
+    if (info?.type !== "jetton_masters") {
+      continue;
+    }
+    const declared = info.extra?.decimals;
+    if (typeof declared === "number" && Number.isInteger(declared)) {
+      return declared;
+    }
+    if (typeof declared === "string" && /^\d+$/.test(declared)) {
+      return Number(declared);
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Остаток jetton-Актива на Адресе владельца.
+ *
+ * Фильтр по адресу мастера ложится ровно на фиксированный список Активов
+ * (ADR-0002): перечисление всех jetton-кошельков владельца не используется.
+ * На живом Адресе их сто семнадцать, среди них скам с подставными symbol
+ * и один с нулевым остатком, и состав Снимка не должен зависеть от того,
+ * что кто-то прислал владельцу.
+ *
+ * Пустой список — это ноль Холдингов, а не недоступность Источника: у владельца
+ * просто нет jetton-кошелька для этого Актива, и toncenter отвечает про это
+ * успехом с HTTP 200.
+ */
+async function tonJettonAmount(
+  raw: string,
+  token: TokenAsset,
+  context: ReadContext,
+): Promise<bigint> {
+  // Мастер канонизируется так же, как Адрес владельца: EQ-запись и UQ-запись
+  // одного мастера — это один и тот же адрес, и сверять ответ надо с сырым.
+  const master = tonRawAddress(token.contract, `Адрес jetton-мастера Актива ${token.symbol}`);
+
+  const response = (await tonGet(
+    "jetton/wallets",
+    { owner_address: raw, jetton_address: master, limit: "10" },
+    context,
+  )) as { jetton_wallets?: unknown; metadata?: unknown };
+
+  const wallets = response.jetton_wallets;
+  if (!Array.isArray(wallets)) {
+    throw new Error(`toncenter отдал jetton-кошельки Актива ${token.symbol} не списком`);
+  }
+
+  const declared = tonDeclaredDecimals(response.metadata, master);
+  if (declared !== undefined && declared !== token.decimals) {
+    throw new Error(
+      `У Актива ${token.symbol} на чейне ${declared} знаков, а в конфигурации ${token.decimals}`,
+    );
+  }
+
+  let amount = 0n;
+  for (const wallet of wallets as TonJettonWallet[]) {
+    // Ответ самопроверяем: кошелёк несёт и владельца, и мастера. Без сверки
+    // ошибка фильтра влила бы в Портфель чужой остаток или чужой Актив.
+    if (!sameTonAddress(wallet.owner, raw)) {
+      throw new Error(
+        `toncenter отдал jetton-кошелёк владельца ${String(wallet.owner)}, а не ${raw}`,
+      );
+    }
+    if (!sameTonAddress(wallet.jetton, master)) {
+      throw new Error(
+        `toncenter отдал jetton-кошелёк Актива ${String(wallet.jetton)}, а не ${master}`,
+      );
+    }
+    amount += tonUnits(wallet.balance, `остаток Актива ${token.symbol}`);
+  }
+  return amount;
+}
+
+/**
+ * Средства владельца в TON: нативный TON плюс jetton-Активы фиксированного
+ * списка (ADR-0002).
+ *
+ * Читается toncenter v3 и только он. Длинный путь через runGetMethod
+ * (get_wallet_address у мастера, затем get_wallet_data у выведенного кошелька)
+ * проверен живьём и даёт то же число, но требует собирать BOC аргумента
+ * руками, возвращает остаток шестнадцатеричной строкой и, главное, докладывает
+ * о любой беде контракта статусом 200 с "ok":true — про владельца без
+ * jetton-кошелька он отвечает exit_code -13 и кладёт в stack постороннее
+ * число 0x17b02, которое наивное чтение превратило бы в выдуманный Холдинг
+ * 0,097026 USDT. Здесь ничего этого нет: остатки приходят десятичными
+ * строками, отсутствие кошелька — пустым списком, а хост уже одобрен ADR-0001.
+ *
+ * tonapi.io отвергнут по двум причинам: нативный остаток он отдаёт
+ * некавыченным числом JSON (ADR-0003), а «у владельца нет этого jetton'а»
+ * (404) и «лимит исчерпан» (429) у него неотличимы по телу — только по статусу.
+ *
+ * Запросы идут по одному: один на нативный остаток и по одному на Актив.
+ * Без ключа toncenter отдаёт 429 при частых обращениях, но, в отличие
+ * от TronGrid, обслуживание не суспендирует — следующий запрос проходит.
+ * Поэтому отдельный ритм запросов здесь не заводится: лимит разбирают общие
+ * повторные попытки, а если и они не помогли, TON честно попадает в число
+ * не ответивших Источников. Проверено живьём: 429 на втором Снимке подряд
+ * со второй попытки разошёлся.
+ */
+function tonSource(address: string, tokens: TokenAsset[]): Source {
+  return {
+    id: "ton",
+    title: "TON",
+    kind: "onchain",
+    read: async (context): Promise<Reading[]> => {
+      // Опечатка отсекается до запроса: на неразбираемый Адрес toncenter
+      // отвечает 422, и без канонизации разные записи одного Адреса дали бы
+      // разные ключи агрегации.
+      const raw = tonRawAddress(address, "Адрес в TON");
+
+      const readings: Reading[] = [];
+
+      const nativeAmount = await tonNativeAmount(raw, context);
+      // Актив с нулевым остатком в Снимок не попадает. Пустой Адрес — это
+      // успех с нулём Холдингов, а не недоступный Источник.
+      if (nativeAmount > 0n) {
+        readings.push({ asset: ton, amount: nativeAmount, address: raw });
+      }
+
+      for (const token of tokens) {
+        const amount = await tonJettonAmount(raw, token, context);
+        if (amount > 0n) {
+          readings.push({ asset: token, amount, address: raw });
+        }
+      }
+
+      return readings;
     },
   };
 }
@@ -605,6 +1442,27 @@ export function listSources(config: Config): Source[] {
   // поэтому blockstream не спрашивается и Полнота от этого не страдает.
   if (config.bitcoinAddress !== undefined) {
     sources.push(bitcoinSource(config.bitcoinAddress));
+  }
+
+  // Незаданный Адрес означает выключенный Источник: TronGrid не спрашивается
+  // вовсе и Полнота от этого не страдает. Адрес здесь свой: Tron не EVM-Сеть,
+  // и evmAddress ей не подходит.
+  if (config.tronAddress !== undefined) {
+    sources.push(tronSource(config.tronAddress, config.tronTokens ?? []));
+  }
+
+  // Незаданный Адрес означает выключенный Источник: узел Solana не спрашивается
+  // вовсе и Полнота от этого не страдает. Адрес здесь свой: Solana не EVM-Сеть,
+  // и evmAddress ей не подходит.
+  if (config.solanaAddress !== undefined) {
+    sources.push(solanaSource(config.solanaAddress, config.solanaTokens ?? []));
+  }
+
+  // Незаданный Адрес означает выключенный Источник: toncenter не спрашивается
+  // вовсе и Полнота от этого не страдает. Адрес здесь свой: TON не EVM-Сеть,
+  // и evmAddress ей не подходит.
+  if (config.tonAddress !== undefined) {
+    sources.push(tonSource(config.tonAddress, config.tonTokens ?? []));
   }
 
   // Незаданный остаток означает выключенный Источник: его нет в списке вовсе,
