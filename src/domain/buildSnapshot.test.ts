@@ -1139,6 +1139,13 @@ describe("Hyperliquid", () => {
     ],
   };
 
+  /**
+   * meta главного перп-декса: collateralToken — это ИНДЕКС спотового Актива,
+   * которым обеспечены перпы. У главного это 0, то есть USDC; у дексов HIP-3
+   * бывает другой — у Felix, например, USDH.
+   */
+  const perpMeta = { collateralToken: 0, universe: [], marginTables: [] };
+
   /** Остатки приходят в человеческих единицах строкой, а не в минимальных. */
   function spotState(balances: { coin: string; token: number; total: string }[]) {
     return {
@@ -1154,6 +1161,8 @@ describe("Hyperliquid", () => {
       onlyHyperliquid,
       perpTransport({
         clearinghouseState: { marginSummary: { accountValue: "1234.56" } },
+        meta: perpMeta,
+        spotMeta,
         spotClearinghouseState: { balances: [] },
         [PRICES]: { "usd-coin": { usd: 1 } },
       }),
@@ -1179,6 +1188,8 @@ describe("Hyperliquid", () => {
       onlyHyperliquid,
       perpTransport({
         clearinghouseState: { marginSummary: { accountValue: "200.0" } },
+        meta: perpMeta,
+        spotMeta,
         spotClearinghouseState: { balances: [] },
         [PRICES]: { "usd-coin": { usd: 0.9998 } },
       }),
@@ -1198,6 +1209,7 @@ describe("Hyperliquid", () => {
       onlyHyperliquid,
       perpTransport({
         clearinghouseState: { marginSummary: { accountValue: "200.0" } },
+        meta: perpMeta,
         spotClearinghouseState: spotState([{ coin: "USDC", token: 0, total: "50.0" }]),
         spotMeta,
         [PRICES]: { "usd-coin": { usd: 1 } },
@@ -1211,6 +1223,69 @@ describe("Hyperliquid", () => {
     ]);
     expect(snapshot.holdings.map((holding) => holding.asset.base)).toEqual(["USDC", "USDC"]);
     expect(snapshot.totalValueUsd).toBe(250);
+  });
+
+  it("берёт Актив обеспечения из meta, а не считает его USDC по умолчанию", async () => {
+    // У дексов HIP-3 обеспечение своё: у Felix это USDH. Захардкоженный USDC
+    // показал бы чужой Актив по чужой цене — и не упал бы при этом.
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport({
+        clearinghouseState: { marginSummary: { accountValue: "100.0" } },
+        meta: { collateralToken: 360, universe: [], marginTables: [] },
+        spotMeta: {
+          tokens: [
+            ...spotMeta.tokens,
+            { name: "USDH", index: 360, weiDecimals: 8, szDecimals: 2 },
+          ],
+        },
+        spotClearinghouseState: { balances: [] },
+        [PRICES]: { "usdh-2": { usd: 1.0 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings[0]!.asset.symbol).toBe("USDH");
+    expect(snapshot.holdings[0]!.asset.key).toBe("hyperliquid:perp:USDH");
+    expect(snapshot.holdings[0]!.asset.decimals).toBe(8);
+    expect(snapshot.totalValueUsd).toBe(100);
+  });
+
+  it("перечисляет Hyperliquid среди не ответивших, если Актив обеспечения не опознан", async () => {
+    // Индекс, которого нет в spotMeta. Оценить обеспечение наугад значило бы
+    // показать выдуманный Актив; занизить сумму молча — не лучше.
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport({
+        clearinghouseState: { marginSummary: { accountValue: "100.0" } },
+        meta: { collateralToken: 9999, universe: [], marginTables: [] },
+        spotMeta,
+        spotClearinghouseState: { balances: [] },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources).toHaveLength(1);
+    expect(snapshot.unavailableSources[0]!.reason).toContain("обеспечения");
+  });
+
+  it("подписывает Холдинги перп-счётом и спотом порознь", async () => {
+    // На одном Адресе в одном Источнике лежат два одинаковых по символу
+    // остатка. Без подписи строки раскрытия неотличимы друг от друга.
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport({
+        clearinghouseState: { marginSummary: { accountValue: "200.0" } },
+        meta: perpMeta,
+        spotClearinghouseState: spotState([{ coin: "USDC", token: 0, total: "50.0" }]),
+        spotMeta,
+        [PRICES]: { "usd-coin": { usd: 1 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.account)).toEqual(["перп", "спот"]);
   });
 
   it("не создаёт Холдинг из пустого перп-счёта", async () => {
@@ -1389,7 +1464,33 @@ describe("Hyperliquid", () => {
     const asked = requests
       .filter((request) => request.includes(HYPERLIQUID))
       .map((request) => request.split(" ")[1]);
+    // meta здесь не спрашивается: перп-счёт пуст, и описывать нечего.
     expect(asked).toEqual(["clearinghouseState", "spotClearinghouseState", "spotMeta"]);
+  });
+
+  it("спрашивает Актив обеспечения только у непустого перп-счёта", async () => {
+    const requests: string[] = [];
+    await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport(
+        {
+          clearinghouseState: { marginSummary: { accountValue: "200.0" } },
+          meta: perpMeta,
+          spotMeta,
+          spotClearinghouseState: { balances: [] },
+          [PRICES]: { "usd-coin": { usd: 1 } },
+        },
+        requests,
+      ),
+      noWait,
+    );
+
+    const asked = requests
+      .filter((request) => request.includes(HYPERLIQUID))
+      .map((request) => request.split(" ")[1]);
+    // spotMeta раньше meta: описания Активов нужны, чтобы превратить индекс
+    // collateralToken в символ и число знаков.
+    expect(asked).toEqual(["clearinghouseState", "spotMeta", "meta", "spotClearinghouseState"]);
   });
 
   it("даёт Холдингу вид Источника «перп-декс» и отслеживаемый Адрес", async () => {

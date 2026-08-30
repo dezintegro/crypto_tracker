@@ -118,6 +118,12 @@ export type AssetPlace = {
    * заглядывать за ним в конфигурацию значило бы досчитывать разрез.
    */
   wallet?: string;
+  /**
+   * Счёт внутри Источника: «спот», «перп». У Hyperliquid это два разных
+   * леджера, и без подписи две строки раскрытия на одном Адресе с одним
+   * символом были бы неотличимы.
+   */
+  account?: string;
   /** Ключ несёт Источник: количества из разных Источников не складываются. */
   assetKey: string;
   symbol: string;
@@ -135,6 +141,7 @@ function placeOf(holding: Holding): AssetPlace {
     sourceKind: holding.sourceKind,
     ...(holding.address === undefined ? {} : { address: holding.address }),
     ...(holding.wallet === undefined ? {} : { wallet: holding.wallet }),
+    ...(holding.account === undefined ? {} : { account: holding.account }),
     assetKey: holding.asset.key,
     symbol: holding.asset.symbol,
     amount: holding.amount,

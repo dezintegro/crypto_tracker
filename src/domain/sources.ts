@@ -1346,34 +1346,14 @@ const PERP_BASE_ASSETS: Record<string, string> = {
   USDH: "USDH",
 };
 
-/**
- * Обеспечение перп-счёта Hyperliquid. Перпы там маржинальны в USDC, и equity
- * выражено в нём же — сама площадка показывает его строкой «USDC» рядом
- * со спотовой. Абстрактным долларом это было бы неправдой сразу дважды:
- * USDC стоит не ровно доллар, и строка разреза не встала бы рядом
- * с остальным USDC владельца.
- *
- * Ключ отдельный от спотового: леджеры разные, и один и тот же Адрес
- * приезжает из них двумя записями — ровно как две карточки на дашборде
- * Hyperliquid. Базовый актив у них общий, поэтому в разрезе они складываются.
- *
- * Восемь знаков — столько же, сколько у спотового USDC (weiDecimals из
- * spotMeta). На меньшем числе дробная часть equity срезалась бы молча.
- */
-const hyperliquidCollateral: Asset = {
-  key: "hyperliquid:perp:USDC",
-  symbol: "USDC",
-  decimals: 8,
-  stable: true,
-  base: "USDC",
-  price: { kind: "coin", id: HYPERLIQUID_COIN_IDS.USDC! },
-};
-
 /** Спотовый остаток, как его отдаёт Hyperliquid. */
 type HyperliquidBalance = { coin?: unknown; token?: unknown; total?: unknown };
 
 /** Описание Актива из spotMeta: связь с остатком идёт по index против token. */
-type HyperliquidToken = { index?: unknown; weiDecimals?: unknown };
+type HyperliquidToken = { index?: unknown; name?: unknown; weiDecimals?: unknown };
+
+/** Символ и число знаков спотового Актива — обе части приходят из spotMeta. */
+type HyperliquidSpotToken = { name: string; decimals: number };
 
 function hyperliquidInfo(request: Record<string, unknown>, context: ReadContext): Promise<unknown> {
   return context.transport(HYPERLIQUID_INFO, {
@@ -1388,7 +1368,7 @@ function hyperliquidInfo(request: Record<string, unknown>, context: ReadContext)
  * Число знаков спотовых Активов. Ответ общий на все Адреса и запрашивается
  * не больше одного раза за чтение: описания Активов от Адреса не зависят.
  */
-async function hyperliquidDecimals(context: ReadContext): Promise<Map<number, number>> {
+async function hyperliquidTokens(context: ReadContext): Promise<Map<number, HyperliquidSpotToken>> {
   const meta = (await hyperliquidInfo({ type: "spotMeta" }, context)) as { tokens?: unknown };
   if (!Array.isArray(meta.tokens)) {
     throw new Error("Hyperliquid не отдал описания Активов: в ответе нет tokens");
@@ -1397,13 +1377,63 @@ async function hyperliquidDecimals(context: ReadContext): Promise<Map<number, nu
   // Число знаков берётся из weiDecimals, а не из szDecimals: szDecimals —
   // это шаг размера в стакане, у HYPE он равен 2 против weiDecimals 8,
   // и количество разошлось бы на шесть порядков.
-  const decimalsByToken = new Map<number, number>();
+  const tokens = new Map<number, HyperliquidSpotToken>();
   for (const token of meta.tokens as HyperliquidToken[]) {
-    if (typeof token.index === "number" && typeof token.weiDecimals === "number") {
-      decimalsByToken.set(token.index, token.weiDecimals);
+    if (
+      typeof token.index === "number" &&
+      typeof token.name === "string" &&
+      typeof token.weiDecimals === "number"
+    ) {
+      tokens.set(token.index, { name: token.name, decimals: token.weiDecimals });
     }
   }
-  return decimalsByToken;
+  return tokens;
+}
+
+/**
+ * Актив, которым обеспечен перп-счёт. Спрашивается у площадки, а не берётся
+ * за USDC: `meta` отдаёт `collateralToken` — ИНДЕКС спотового Актива, — и у
+ * главного перп-декса это 0, то есть USDC, а у дексов HIP-3 бывает другой.
+ * У Felix, например, обеспечение в USDH. Захардкоженный USDC показал бы там
+ * чужой Актив по чужой цене и не упал бы при этом.
+ *
+ * Ключ отдельный от спотового: леджеры спота и перпов разные, и один Адрес
+ * приезжает из них двумя записями — ровно как две карточки на дашборде
+ * Hyperliquid. Базовый актив у них общий, поэтому в разрезе они складываются.
+ *
+ * Число знаков — weiDecimals того же Актива в споте: equity приходит
+ * десятичной строкой, и на меньшем числе дробная часть срезалась бы молча.
+ */
+async function hyperliquidCollateral(
+  context: ReadContext,
+  tokens: Map<number, HyperliquidSpotToken>,
+  stableSymbols: string[],
+): Promise<Asset> {
+  const meta = (await hyperliquidInfo({ type: "meta" }, context)) as {
+    collateralToken?: unknown;
+  };
+  const index = meta.collateralToken;
+  if (typeof index !== "number") {
+    throw new Error("Hyperliquid не отдал Актив обеспечения перп-счёта: в meta нет collateralToken");
+  }
+
+  const token = tokens.get(index);
+  // Неопознанный индекс — это неизвестный Актив, а не повод подставить USDC:
+  // подстановка показала бы чужой Актив по чужой цене при полном Снимке.
+  if (token === undefined) {
+    throw new Error(`Hyperliquid не отдал описание Актива обеспечения с индексом ${index}`);
+  }
+
+  const coinId = HYPERLIQUID_COIN_IDS[token.name];
+  const base = PERP_BASE_ASSETS[token.name];
+  return {
+    key: `hyperliquid:perp:${token.name}`,
+    symbol: token.name,
+    decimals: token.decimals,
+    stable: isDeclaredStable(stableSymbols, token.name),
+    ...(base === undefined ? {} : { base }),
+    price: coinId === undefined ? { kind: "unknown" } : { kind: "coin", id: coinId },
+  };
 }
 
 /**
@@ -1427,8 +1457,10 @@ function hyperliquidSource(addresses: WatchedAddress[], stableSymbols: string[])
     kind: "perp-dex",
     read: async (context): Promise<Reading[]> => {
       const readings: Reading[] = [];
-      // Описания Активов общие на все Адреса: запрашиваются лениво и однажды.
-      let decimalsByToken: Map<number, number> | undefined;
+      // Описания Активов и Актив обеспечения общие на все Адреса:
+      // запрашиваются лениво и однажды.
+      let tokens: Map<number, HyperliquidSpotToken> | undefined;
+      let collateral: Asset | undefined;
 
       for (const entry of addresses) {
         const address = entry.address;
@@ -1445,14 +1477,22 @@ function hyperliquidSource(addresses: WatchedAddress[], stableSymbols: string[])
         if (typeof accountValue !== "string") {
           throw new Error("Hyperliquid не отдал equity перп-счёта: в ответе нет marginSummary");
         }
-        const perpAmount = toMinorUnitsFromText(accountValue, hyperliquidCollateral.decimals);
-        if (perpAmount > 0n) {
-          readings.push({
-            asset: hyperliquidCollateral,
-            amount: perpAmount,
-            address,
-            wallet: entry.wallet,
-          });
+        if (!isZeroText(accountValue)) {
+          collateral ??= await hyperliquidCollateral(
+            context,
+            (tokens ??= await hyperliquidTokens(context)),
+            stableSymbols,
+          );
+          const perpAmount = toMinorUnitsFromText(accountValue, collateral.decimals);
+          if (perpAmount > 0n) {
+            readings.push({
+              asset: collateral,
+              amount: perpAmount,
+              address,
+              wallet: entry.wallet,
+              account: "перп",
+            });
+          }
         }
 
         const state = (await hyperliquidInfo(
@@ -1472,7 +1512,7 @@ function hyperliquidSource(addresses: WatchedAddress[], stableSymbols: string[])
           continue;
         }
 
-        decimalsByToken ??= await hyperliquidDecimals(context);
+        tokens ??= await hyperliquidTokens(context);
 
         for (const balance of state.balances as HyperliquidBalance[]) {
           const { coin, token, total } = balance;
@@ -1485,7 +1525,7 @@ function hyperliquidSource(addresses: WatchedAddress[], stableSymbols: string[])
             continue;
           }
 
-          const decimals = decimalsByToken.get(token);
+          const decimals = tokens.get(token)?.decimals;
           // Без числа знаков количество не привести. Подставить привычные
           // восемнадцать или пропустить Актив — оба варианта тихо искажают сумму.
           if (decimals === undefined) {
@@ -1507,6 +1547,7 @@ function hyperliquidSource(addresses: WatchedAddress[], stableSymbols: string[])
             amount: toMinorUnitsFromText(total, decimals),
             address,
             wallet: entry.wallet,
+            account: "спот",
           });
         }
       }

@@ -104,6 +104,8 @@ export async function buildSnapshot(
         // Ярлык Кошелька едет с Холдингом, чтобы разрез мог подписать Адрес,
         // не заглядывая в конфигурацию. В подсчёт он не входит.
         wallet: reading.wallet,
+        // Счёт внутри Источника — такая же подпись для глаз, как и Кошелёк.
+        account: reading.account,
         asset: reading.asset,
         amount: reading.amount,
         priceUsd,

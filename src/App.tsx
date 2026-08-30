@@ -406,6 +406,15 @@ function PlaceRows({ places }: { places: AssetPlace[] }) {
           <tr key={`${place.sourceId}:${place.assetKey}:${place.address ?? ""}`}>
             <td>
               {place.sourceTitle} <span className="kind-tag">{kindTitle(place.sourceKind)}</span>
+              {/* Счёт внутри Источника: у Hyperliquid спот и перпы — разные
+                  леджеры, и без подписи две строки на одном Адресе с одним
+                  символом были бы неотличимы. */}
+              {place.account !== undefined && (
+                <>
+                  {" "}
+                  <span className="kind-tag">{place.account}</span>
+                </>
+              )}
               {/* Адрес виден в каждой строке раскрытия, а не только во вкладке «По Адресу». */}
               <AddressLabel address={place.address} wallet={place.wallet} />
             </td>

@@ -117,6 +117,15 @@ export type Reading = {
   address?: string;
   /** Ярлык Кошелька того Адреса, с которого прочитано (CONTEXT.md, «Кошелёк»). */
   wallet?: string;
+  /**
+   * Счёт внутри Источника, если их там несколько: у Hyperliquid спот и перпы
+   * — разные леджеры, и один Адрес приезжает из них двумя записями с одним
+   * и тем же символом. Без подписи строки раскрытия неотличимы.
+   *
+   * Ни на подсчёт, ни на тождественность Актива не влияет — как и ярлык
+   * Кошелька, это подпись для глаз.
+   */
+  account?: string;
 };
 
 export type ReadContext = {
@@ -163,6 +172,8 @@ export type Holding = {
    * (CONTEXT.md, «Кошелёк»).
    */
   wallet?: string;
+  /** Счёт внутри Источника: «спот», «перп». Подпись для глаз (см. Reading). */
+  account?: string;
   asset: Asset;
   amount: bigint;
   priceUsd: number | undefined;
