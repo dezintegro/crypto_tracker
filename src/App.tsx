@@ -13,7 +13,7 @@ import type {
 import type { Snapshot } from "./domain/types";
 import { applyWatchlist, relabel } from "./domain/watchlist";
 import type { Watchlist } from "./domain/watchlist";
-import { config, isUsingExampleConfig } from "./config";
+import { config, isUsingExampleConfig, referenceOverrides } from "./config";
 import { AddressesPage } from "./AddressesPage";
 import { forgetWatchlist, loadWatchlist, saveWatchlist } from "./watchlistStore";
 import { httpTransport } from "./transport";
@@ -192,6 +192,18 @@ export function App() {
             Ни одного Адреса не отслеживается.{" "}
             <a href={ADDRESSES_ROUTE}>Заведите Адрес</a>, чтобы было что считать.
             {isUsingExampleConfig && " Файл конфигурации сейчас — пример из репозитория."}
+          </p>
+        )}
+
+        {/* Подменённая справочная таблица не обновляется вместе с репозиторием:
+            новый Актив до Портфеля не доедет, а средства на нём просто
+            не будут считаться при формально полном Снимке. */}
+        {referenceOverrides.length > 0 && (
+          <p className="note">
+            Личная конфигурация подменяет справочные таблицы:{" "}
+            {referenceOverrides.join(", ")}. Новые Активы из репозитория в них
+            не попадут — удалите поле из <code>src/config.local.ts</code>, если
+            подмена больше не нужна.
           </p>
         )}
 
@@ -448,7 +460,7 @@ function Addresses({ slice }: { slice: Slice<AddressRow> }) {
                   <td>
                     <span className="symbol">{asset.symbol}</span>
                     <span className="where">
-                      {asset.places.map((place) => place.sourceTitle).join(", ")}
+                      {sourceTitles(asset.places)}
                     </span>
                     {asset.hasUnpriced && <span className="tag">часть без цены</span>}
                   </td>
@@ -519,7 +531,7 @@ function Assets({ slice }: { slice: Slice<AssetRow> }) {
             <span>
               <span className="symbol">{row.symbol}</span>
               {ambiguous.has(row.symbol) && (
-                <span className="where">{row.places.map((place) => place.sourceTitle).join(", ")}</span>
+                <span className="where">{sourceTitles(row.places)}</span>
               )}
               {row.stable && <span className="tag">стабильный</span>}
               {row.hasUnpriced && <span className="tag">часть без цены</span>}
@@ -534,6 +546,16 @@ function Assets({ slice }: { slice: Slice<AssetRow> }) {
       ))}
     </div>
   );
+}
+
+/**
+ * Источники, в которых лежит Актив, — перечислением и без повторов. Мест
+ * в одном Источнике бывает несколько: один Актив на двух Адресах владельца
+ * в одной Сети — это две записи, но Источник у них один, и называть его
+ * дважды значит показывать «BNB Smart Chain, BNB Smart Chain».
+ */
+function sourceTitles(places: AssetPlace[]): string {
+  return [...new Set(places.map((place) => place.sourceTitle))].join(", ");
 }
 
 /**

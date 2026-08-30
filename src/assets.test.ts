@@ -1,0 +1,182 @@
+import { describe, expect, it } from "vitest";
+import { networks, solanaTokens, stableSymbols, tonTokens, tronTokens, withReference } from "./assets";
+import { listSources } from "./domain/sources";
+import type { TokenAsset } from "./domain/types";
+
+/**
+ * Справочные данные проверяются как данные: не «работает ли код», а «то ли
+ * в таблицах написано». Молчаливо неверная таблица — самый дорогой класс
+ * ошибки в этом проекте: Снимок остаётся полным, а средств в нём нет.
+ */
+
+const tokensOf = (id: string) => networks.find((network) => network.id === id)?.tokens ?? [];
+
+describe("withReference", () => {
+  it("достраивает личную конфигурацию, в которой таблиц Активов нет вовсе", () => {
+    // Ровно эта дыра и съела USDT на Tron: личная конфигурация была
+    // урезанной копией примера и таблицу Активов Tron не содержала,
+    // поэтому у Адреса читался только TRX — без единой ошибки.
+    const { config, overrides } = withReference({ evmAddresses: [] });
+
+    expect(config.tronTokens?.length).toBeGreaterThan(0);
+    expect(config.solanaTokens?.length).toBeGreaterThan(0);
+    expect(config.tonTokens?.length).toBeGreaterThan(0);
+    expect(config.networks.length).toBeGreaterThan(0);
+    expect(overrides).toEqual([]);
+  });
+
+  it("называет каждую справочную таблицу, которую личная конфигурация подменила", () => {
+    const { overrides } = withReference({ evmAddresses: [], networks: [], tronTokens: [] });
+    expect(overrides).toEqual(["Сети", "Активы Tron"]);
+  });
+
+  it("оставляет подменённую таблицу как есть, а не сливает её со справочной", () => {
+    // Слияние вернуло бы Актив, который владелец убрал намеренно.
+    const { config } = withReference({ evmAddresses: [], tronTokens: [] });
+    expect(config.tronTokens).toEqual([]);
+  });
+
+  it("даёт рабочую конфигурацию из одних только Адресов", () => {
+    const { config } = withReference({
+      evmAddresses: [{ address: "0xd8dA6BF26964aF9D7eEd9e03E53415D37aA96045" }],
+      tronAddresses: [{ address: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t" }],
+    });
+    expect(listSources(config).map((source) => source.id)).toContain("tron");
+  });
+});
+
+describe("состав отслеживаемых Активов", () => {
+  it("несёт USDT и USDC в Tron", () => {
+    expect(tronTokens.map((token) => token.symbol).sort()).toEqual(["USDC", "USDT"]);
+  });
+
+  it("несёт стабильные Активы в каждом не-EVM семействе", () => {
+    for (const table of [tronTokens, solanaTokens, tonTokens]) {
+      expect(table.filter((token) => token.stable).length).toBeGreaterThan(0);
+    }
+  });
+
+  it("несёт USDT и USDC в каждой EVM-Сети", () => {
+    for (const network of networks) {
+      const symbols = network.tokens.map((token) => token.symbol);
+      expect(symbols).toContain("USDT");
+      expect(symbols).toContain("USDC");
+    }
+  });
+});
+
+describe("USDe", () => {
+  const usde = (tokens: TokenAsset[]): TokenAsset[] =>
+    tokens.filter((token) => token.symbol === "USDe");
+
+  it("объявлен в тех Сетях, где он проверен живым вызовом", () => {
+    for (const id of ["ethereum", "arbitrum", "base", "bsc", "optimism"]) {
+      expect(usde(tokensOf(id))).toHaveLength(1);
+    }
+  });
+
+  it("НЕ объявлен на Polygon: контракта там не существует", () => {
+    // eth_call к адресу, по которому USDe живёт на пяти других Сетях,
+    // возвращает на Polygon пустой результат. Объявленный «на всякий случай»
+    // Актив читал бы пустоту и показывал ноль там, где Актива нет вовсе.
+    expect(usde(tokensOf("polygon"))).toEqual([]);
+  });
+
+  it("объявлен в Solana и TON", () => {
+    expect(usde(solanaTokens)).toHaveLength(1);
+    expect(usde(tonTokens)).toHaveLength(1);
+  });
+
+  it("несёт СВОЁ число знаков в каждом семействе", () => {
+    // Восемнадцать в EVM, девять в Solana, шесть в TON. Перенос строки между
+    // семействами не сломал бы ничего заметного — количество просто уехало бы
+    // на девять или двенадцать порядков.
+    expect(usde(tokensOf("ethereum"))[0]?.decimals).toBe(18);
+    expect(usde(tokensOf("bsc"))[0]?.decimals).toBe(18);
+    expect(usde(solanaTokens)[0]?.decimals).toBe(9);
+    expect(usde(tonTokens)[0]?.decimals).toBe(6);
+  });
+
+  it("берёт цену по одному идентификатору во всех семействах", () => {
+    // В отличие от USDT и USDC, у которых на каждой Сети своя мостовая
+    // эмиссия со своей котировкой, USDe везде один и тот же Актив.
+    const all = [...networks.flatMap((network) => network.tokens), ...solanaTokens, ...tonTokens];
+    for (const token of usde(all)) {
+      expect(token.price).toEqual({ kind: "coin", id: "ethena-usde" });
+      expect(token.stable).toBe(true);
+    }
+  });
+
+  it("объявлен стабильным и на перп-дексах, где он приходит символом USDE", () => {
+    // Регистр значащий: Hyperliquid называет его USDE, а не USDe.
+    expect(stableSymbols).toContain("USDE");
+  });
+});
+
+describe("обёрнутые нативные монеты", () => {
+  const wrappedOf = (id: string): TokenAsset[] =>
+    tokensOf(id).filter((token) => /^W/.test(token.symbol));
+
+  it("объявлены в каждой EVM-Сети — своя обёртка своей монеты", () => {
+    // На Polygon обёртка нативной монеты называется WPOL, а не WETH,
+    // а на BSC — WBNB. Подставить WETH «как везде» значило бы объявить
+    // Актив, которым владелец не владеет, и не объявить тот, которым владеет.
+    expect(wrappedOf("ethereum").map((token) => token.symbol)).toEqual(["WETH"]);
+    expect(wrappedOf("arbitrum").map((token) => token.symbol)).toEqual(["WETH"]);
+    expect(wrappedOf("base").map((token) => token.symbol)).toEqual(["WETH"]);
+    expect(wrappedOf("optimism").map((token) => token.symbol)).toEqual(["WETH"]);
+    expect(wrappedOf("polygon").map((token) => token.symbol)).toEqual(["WPOL", "WETH"]);
+    expect(wrappedOf("bsc").map((token) => token.symbol)).toEqual(["WBNB", "WETH"]);
+  });
+
+  it("объявлен WSOL в Solana", () => {
+    expect(solanaTokens.filter((token) => token.symbol === "WSOL")).toHaveLength(1);
+  });
+
+  it("не считаются стабильными: это та же волатильная монета в виде токена", () => {
+    for (const network of networks) {
+      for (const token of wrappedOf(network.id)) {
+        expect(token.stable).toBe(false);
+      }
+    }
+    expect(solanaTokens.find((token) => token.symbol === "WSOL")?.stable).toBe(false);
+  });
+
+  it("берут цену КАЖДЫЙ по своему идентификатору", () => {
+    // Главная ловушка: WETH на Arbitrum, Base, Optimism, Polygon и BSC —
+    // разные мостовые эмиссии со своими котировками. Один идентификатор
+    // на всех показывал бы цену не того Актива, которым владеешь, —
+    // и отвязка любой из эмиссий осталась бы невидимой.
+    const ids = networks
+      .flatMap((network) => wrappedOf(network.id))
+      .map((token) => (token.price.kind === "coin" ? token.price.id : token.price.kind));
+
+    expect(new Set(ids).size).toBe(ids.length);
+    expect(ids).not.toContain("ethereum");
+  });
+
+  it("несут восемнадцать знаков в EVM и девять в Solana", () => {
+    for (const network of networks) {
+      for (const token of wrappedOf(network.id)) {
+        expect(token.decimals).toBe(18);
+      }
+    }
+    expect(solanaTokens.find((token) => token.symbol === "WSOL")?.decimals).toBe(9);
+  });
+});
+
+describe("ключи Активов", () => {
+  it("различают Активы внутри каждой таблицы", () => {
+    // Ключ — единица агрегации поперёк Источников: совпадение ключей
+    // склеило бы два разных Актива в один Холдинг.
+    for (const table of [...networks.map((network) => network.tokens), tronTokens, solanaTokens, tonTokens]) {
+      const keys = table.map((token) => token.key);
+      expect(new Set(keys).size).toBe(keys.length);
+    }
+  });
+
+  it("не повторяются между Сетями: один symbol в разных Сетях — разные Активы", () => {
+    const keys = networks.flatMap((network) => network.tokens.map((token) => token.key));
+    expect(new Set(keys).size).toBe(keys.length);
+  });
+});

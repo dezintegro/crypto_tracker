@@ -1,0 +1,429 @@
+import type { Config, NetworkConfig, SolanaTokenAsset, TokenAsset } from "./domain/types";
+
+/**
+ * Выверенные справочные данные приложения: Сети, их узлы и состав
+ * отслеживаемых Активов.
+ *
+ * Это НЕ данные владельца и не его настройка. Адреса владельца ведутся
+ * в интерфейсе и живут в браузере (ADR-0005), а вот какой контракт считать
+ * USDT на Arbitrum и сколько у него знаков — вопрос с одним правильным
+ * ответом, и ответ этот проверен живыми вызовами symbol(), decimals(),
+ * currency() и l1Token() на самих узлах.
+ *
+ * Поэтому таблицы живут ЗДЕСЬ, а не в личной конфигурации. Личная копия
+ * этих таблиц устаревает молча: новый Актив, добавленный в репозиторий,
+ * до владельца не доедет, а средства на нём просто не будут считаться —
+ * ровно так USDT на Tron однажды и пропал из Портфеля.
+ */
+
+/**
+ * Цена берётся по идентификатору монеты, а не по адресу контракта: это один
+ * запрос на весь Снимок вместо шести (по одному на Сеть), а endpoint
+ * simple/price заметно устойчивее к лимитам, чем token_price.
+ *
+ * Идентификаторы у каждого Актива СВОИ и разрешены живой сверкой через
+ * /coins/{platform}/contract/{address}. Обобщать их до "tether" и "usd-coin"
+ * нельзя: USDT на Arbitrum и Polygon — это usdt0, на Base и Optimism —
+ * мостовые версии, а на BSC — расписки Binance-Peg, а не эмиссия Tether.
+ * Котировки у них расходятся, и отвязка любой из них должна быть видна.
+ */
+function usd(
+  platform: string,
+  contract: string,
+  symbol: string,
+  decimals: number,
+  coin: string,
+): TokenAsset {
+  return {
+    key: `${platform}:${contract.toLowerCase()}`,
+    symbol,
+    decimals,
+    stable: true,
+    price: { kind: "coin", id: coin },
+    contract,
+  };
+}
+
+/**
+ * Обёрнутая нативная монета Сети: WETH, WPOL, WBNB. Стабильной не является —
+ * это та же волатильная монета, только в виде токена, и в разрезе «стабильные
+ * и волатильные» ей место рядом с самой монетой, а не рядом с USDC.
+ *
+ * Идентификатор цены у каждой Сети СВОЙ, и это не формальность: на Ethereum
+ * это weth, а на Arbitrum, Base, Optimism, Polygon и BSC — мостовые эмиссии
+ * со своими идентификаторами и своими котировками. Обобщить их до "ethereum"
+ * значило бы показывать цену не того Актива, которым владеешь. Все разрешены
+ * живой сверкой /coins/{platform}/contract/{адрес}.
+ */
+function wrapped(
+  platform: string,
+  contract: string,
+  symbol: string,
+  coin: string,
+): TokenAsset {
+  return {
+    key: `${platform}:${contract.toLowerCase()}`,
+    symbol,
+    // Восемнадцать знаков у всех шести: проверено decimals() на самих
+    // контрактах. Это не «знаки Сети» и не догадка по аналогии.
+    decimals: 18,
+    stable: false,
+    price: { kind: "coin", id: coin },
+    contract,
+  };
+}
+
+/**
+ * USDe — синтетический доллар Ethena. Один и тот же Актив на всех Сетях,
+ * поэтому идентификатор цены у него ОДИН — ethena-usde, — в отличие от USDT
+ * и USDC, у которых на каждой Сети своя мостовая эмиссия со своей котировкой.
+ * Разрешено живой сверкой /coins/{platform}/contract/{адрес} по каждой Сети.
+ *
+ * Внимание к числу знаков: их ВОСЕМНАДЦАТЬ в EVM-Сетях, ДЕВЯТЬ на Solana
+ * и ШЕСТЬ на TON. Перенести строку между семействами нельзя: ошибка
+ * не всплывёт нигде, количество просто уедет на девять или двенадцать
+ * порядков. Все три подтверждены на чейне — decimals() у контрактов,
+ * байт mint-аккаунта у Solana, jetton_content.decimals у мастера TON.
+ *
+ * На Polygon USDe нет: eth_call к тому же адресу, по которому он живёт
+ * на пяти других Сетях, возвращает пустой результат — контракта там просто
+ * не существует. Объявить его «на всякий случай» значило бы читать пустоту
+ * и показывать ноль там, где Актива нет вовсе.
+ */
+const USDE = "0x5d3a1Ff2b6BAb83b63cd9AD0787074081a52ef34";
+
+const ethereum: NetworkConfig = {
+  id: "ethereum",
+  title: "Ethereum",
+  rpcUrl: "https://ethereum-rpc.publicnode.com",
+  nativeAsset: {
+    key: "coin:ethereum",
+    symbol: "ETH",
+    decimals: 18,
+    stable: false,
+    price: { kind: "coin", id: "ethereum" },
+  },
+  tokens: [
+    usd("ethereum", "0xdAC17F958D2ee523a2206206994597C13D831ec7", "USDT", 6, "tether"),
+    usd("ethereum", "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48", "USDC", 6, "usd-coin"),
+    usd("ethereum", "0x4c9EDD5852cd905f086C759E8383e09bff1E68B3", "USDe", 18, "ethena-usde"),
+    wrapped("ethereum", "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", "WETH", "weth"),
+  ],
+};
+
+const arbitrum: NetworkConfig = {
+  id: "arbitrum",
+  title: "Arbitrum One",
+  rpcUrl: "https://arbitrum-one-rpc.publicnode.com",
+  nativeAsset: {
+    key: "coin:ethereum",
+    symbol: "ETH",
+    decimals: 18,
+    stable: false,
+    price: { kind: "coin", id: "ethereum" },
+  },
+  tokens: [
+    // На чейне символ у этого контракта сейчас USD₮0 — это и есть USDT на Arbitrum.
+    usd("arbitrum-one", "0xFd086bC7CD5C481DCC9C85ebE478A1C0b69FCbb9", "USDT", 6, "usdt0"),
+    usd("arbitrum-one", "0xaf88d065e77c8cC2239327C5EDb3A432268e5831", "USDC", 6, "usd-coin"),
+    usd("arbitrum-one", "0xFF970A61A04b1cA14834A43f5dE4533eBDDB5CC8", "USDC.e", 6, "usd-coin-ethereum-bridged"),
+    usd("arbitrum-one", USDE, "USDe", 18, "ethena-usde"),
+    wrapped("arbitrum-one", "0x82aF49447D8a07e3bd95BD0d56f35241523fBab1", "WETH", "arbitrum-bridged-weth-arbitrum-one"),
+  ],
+};
+
+const base: NetworkConfig = {
+  id: "base",
+  title: "Base",
+  rpcUrl: "https://base-rpc.publicnode.com",
+  nativeAsset: {
+    key: "coin:ethereum",
+    symbol: "ETH",
+    decimals: 18,
+    stable: false,
+    price: { kind: "coin", id: "ethereum" },
+  },
+  tokens: [
+    usd("base", "0xfde4C96c8593536E31F229EA8f37b2ADa2699bb2", "USDT", 6, "l2-standard-bridged-usdt-base"),
+    usd("base", "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913", "USDC", 6, "usd-coin"),
+    usd("base", "0xd9aAEc86B65D86f6A7B5B1b0c42FFA531710b6CA", "USDbC", 6, "bridged-usd-coin-base"),
+    usd("base", USDE, "USDe", 18, "ethena-usde"),
+    wrapped("base", "0x4200000000000000000000000000000000000006", "WETH", "l2-standard-bridged-weth-base"),
+  ],
+};
+
+const bsc: NetworkConfig = {
+  id: "bsc",
+  title: "BNB Smart Chain",
+  rpcUrl: "https://bsc-rpc.publicnode.com",
+  nativeAsset: {
+    key: "coin:binancecoin",
+    symbol: "BNB",
+    decimals: 18,
+    stable: false,
+    price: { kind: "coin", id: "binancecoin" },
+  },
+  // Внимание: на BSC у обоих Активов 18 знаков, а не 6, как в остальных Сетях.
+  tokens: [
+    usd("binance-smart-chain", "0x55d398326f99059fF775485246999027B3197955", "USDT", 18, "binance-bridged-usdt-bnb-smart-chain"),
+    usd("binance-smart-chain", "0x8AC76a51cc950d9822D68b83fE1Ad97B32Cd580d", "USDC", 18, "binance-bridged-usdc-bnb-smart-chain"),
+    usd("binance-smart-chain", USDE, "USDe", 18, "ethena-usde"),
+    wrapped("binance-smart-chain", "0xbb4CdB9CBd36B01bD1cBaEBF2De08d9173bc095c", "WBNB", "wbnb"),
+    // Здесь WETH — не обёртка нативной монеты, а мостовой эфир на BSC:
+    // на чейне у него symbol "ETH" и name "Ethereum Token". Подписываем
+    // его WETH, чтобы не путать с нативным ETH других Сетей.
+    wrapped("binance-smart-chain", "0x2170Ed0880ac9A755fd29B2688956BD959F933F8", "WETH", "binance-peg-weth"),
+  ],
+};
+
+const polygon: NetworkConfig = {
+  id: "polygon",
+  title: "Polygon",
+  rpcUrl: "https://polygon-bor-rpc.publicnode.com",
+  nativeAsset: {
+    key: "coin:polygon-ecosystem-token",
+    symbol: "POL",
+    decimals: 18,
+    stable: false,
+    // Именно POL, а не устаревший matic-network: у них разные котировки.
+    price: { kind: "coin", id: "polygon-ecosystem-token" },
+  },
+  tokens: [
+    usd("polygon-pos", "0xc2132D05D31c914a87C6611C10748AEb04B58e8F", "USDT", 6, "usdt0"),
+    usd("polygon-pos", "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359", "USDC", 6, "usd-coin"),
+    usd("polygon-pos", "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174", "USDC.e", 6, "bridged-usdc-polygon-pos-bridge"),
+    // Обёртка нативной монеты Polygon — это WPOL, а не WETH: на чейне
+    // у контракта symbol "WPOL". Идентификатор цены при этом остался
+    // историческим — wmatic.
+    wrapped("polygon-pos", "0x0d500B1d8E8eF31E21C99d1Db9A6444d3ADf1270", "WPOL", "wmatic"),
+    // А WETH на Polygon — мостовой эфир, отдельный Актив со своей котировкой.
+    wrapped("polygon-pos", "0x7ceB23fD6bC0adD59E62ac25578270cFf1b9f619", "WETH", "polygon-pos-bridged-weth-polygon-pos"),
+  ],
+};
+
+const optimism: NetworkConfig = {
+  id: "optimism",
+  title: "Optimism",
+  rpcUrl: "https://optimism-rpc.publicnode.com",
+  nativeAsset: {
+    key: "coin:ethereum",
+    symbol: "ETH",
+    decimals: 18,
+    stable: false,
+    price: { kind: "coin", id: "ethereum" },
+  },
+  tokens: [
+    usd("optimistic-ethereum", "0x94b008aA00579c1307B0EF2c499aD98a8ce58e58", "USDT", 6, "bridged-usdt"),
+    usd("optimistic-ethereum", "0x0b2C639c533813f4Aa9D7837CAf62653d097Ff85", "USDC", 6, "usd-coin"),
+    // Нативный и мостовой USDC на Optimism неотличимы по symbol и name на чейне.
+    usd("optimistic-ethereum", "0x7F5c764cBc14f9669B88837ca1490cCa17c31607", "USDC.e", 6, "bridged-usd-coin-optimism"),
+    usd("optimistic-ethereum", USDE, "USDe", 18, "ethena-usde"),
+    wrapped("optimistic-ethereum", "0x4200000000000000000000000000000000000006", "WETH", "l2-standard-bridged-weth-optimism"),
+  ],
+};
+
+/**
+ * Отслеживаемые Активы Tron. Адреса контрактов и их decimals проверены живыми
+ * вызовами decimals() и symbol() на самих контрактах: у обоих шесть знаков,
+ * а не восемнадцать — восемнадцатизначные TRC20 в Tron встречаются массово,
+ * и брать шесть «по аналогии с USDT» для произвольного Актива нельзя.
+ *
+ * Помощник usd() здесь не годится: он строит ключ через toLowerCase, а в base58
+ * регистр значащий — это часть записи Адреса, а не её оформление.
+ *
+ * Идентификаторы цен разрешены живой сверкой через /coins/tron/contract/{адрес}.
+ * Внимание: верхнеуровневое поле contract_address того же ответа содержит
+ * АДРЕС ETHEREUM, а не Tron; тронный адрес лежит только в detail_platforms.tron.
+ */
+export const tronTokens: TokenAsset[] = [
+  {
+    key: "tron:TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+    symbol: "USDT",
+    decimals: 6,
+    stable: true,
+    price: { kind: "coin", id: "tether" },
+    contract: "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t",
+  },
+  {
+    key: "tron:TEkxiTehnzSmSe2XqrBj4w32RUN966rdz8",
+    symbol: "USDC",
+    decimals: 6,
+    stable: true,
+    price: { kind: "coin", id: "usd-coin" },
+    contract: "TEkxiTehnzSmSe2XqrBj4w32RUN966rdz8",
+  },
+];
+
+/**
+ * Отслеживаемые SPL-Активы. Здесь contract — это адрес mint, а standard —
+ * программа токена, и она задаётся явно, потому что от неё зависит вывод
+ * адреса ассоциированного токен-аккаунта. USDC и USDT на Solana сегодня
+ * классические (spl-token), но PYUSD и почти всё новое живёт в Token-2022,
+ * и вывод с чужой программой даёт валидный адрес несуществующего аккаунта:
+ * узел ответит успехом с value:null, средства молча выпадут из суммы,
+ * а Снимок останется полным. Стандарт и decimals проверены живым
+ * getAccountInfo на самих mint: у обоих по шесть знаков.
+ *
+ * Внимание к числу знаков: перенести сюда строку из конфигурации BSC нельзя —
+ * там у USDT и USDC по восемнадцать знаков, а здесь по шесть, и механическое
+ * переиспользование занизило бы количество в 10^12 раз без единой ошибки.
+ * Расхождение с чейном Источник теперь ловит сам, но лучше не полагаться.
+ *
+ * Помощник usd() здесь не годится: он строит ключ через toLowerCase, а в base58
+ * регистр значащий — это часть записи адреса, а не её оформление.
+ *
+ * Идентификаторы цен разрешены живой сверкой через /coins/solana/contract/{mint}.
+ * В отличие от EVM-Сетей, на Solana это канонические эмиссии, поэтому
+ * идентификаторы совпадают с эфирными: "tether" и "usd-coin", а не usdt0
+ * и не мостовые версии.
+ */
+export const solanaTokens: SolanaTokenAsset[] = [
+  {
+    key: "solana:Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+    symbol: "USDT",
+    decimals: 6,
+    stable: true,
+    price: { kind: "coin", id: "tether" },
+    contract: "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+    standard: "spl-token",
+  },
+  {
+    key: "solana:EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    symbol: "USDC",
+    decimals: 6,
+    stable: true,
+    price: { kind: "coin", id: "usd-coin" },
+    contract: "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    standard: "spl-token",
+  },
+  {
+    // Программа-владелец mint — классический spl-token, а не Token-2022:
+    // проверено getAccountInfo. Знаков ДЕВЯТЬ, а не восемнадцать, как
+    // у того же Актива в EVM-Сетях.
+    key: "solana:DEkqHyPN7GMRJ5cArtQFAWefqbZb33Hyf6s5iCwjEonT",
+    symbol: "USDe",
+    decimals: 9,
+    stable: true,
+    price: { kind: "coin", id: "ethena-usde" },
+    contract: "DEkqHyPN7GMRJ5cArtQFAWefqbZb33Hyf6s5iCwjEonT",
+    standard: "spl-token",
+  },
+  {
+    // Обёрнутый SOL. Программа-владелец mint — классический spl-token,
+    // знаков девять, как у самого SOL: проверено getAccountInfo.
+    // Цена берётся по СВОЕМУ идентификатору wrapped-solana, а не по solana:
+    // это разные записи в источнике цен, и подменять одну другой нельзя.
+    key: "solana:So11111111111111111111111111111111111111112",
+    symbol: "WSOL",
+    decimals: 9,
+    stable: false,
+    price: { kind: "coin", id: "wrapped-solana" },
+    contract: "So11111111111111111111111111111111111111112",
+    standard: "spl-token",
+  },
+];
+
+/**
+ * Отслеживаемые jetton-Активы TON. Здесь contract — это адрес jetton-мастера.
+ * Ключ строится по сырой форме адреса мастера, а не по дружелюбной: EQ-запись
+ * и UQ-запись — это один и тот же адрес, и ключ по строке разъехался бы на два.
+ *
+ * Помощник usd() здесь не годится: он строит ключ через toLowerCase, а
+ * в дружелюбной записи регистр значащий — это часть самой записи.
+ *
+ * Внимание к числу знаков: у USDT на TON их ШЕСТЬ, а у самого TON — девять,
+ * и оба Актива живут в одном Источнике. Взять «знаки Сети» значит занизить
+ * USDT ровно в тысячу раз без единой ошибки. Шесть подтверждены двумя
+ * независимыми источниками: jetton_content.decimals у мастера и метаданные
+ * tonapi; Источник сверяет их с чейном сам и падает на расхождении.
+ *
+ * Цена берётся идентификатором монеты, а не адресом контракта: разрешено
+ * живой сверкой через /coins/the-open-network/contract/{адрес мастера} →
+ * id "tether". Контрактный путь для TON вдобавок неудобен тем, что CoinGecko
+ * возвращает ключ в исходном смешанном регистре.
+ *
+ * Стабильность объявлена здесь, а не выведена из symbol: настоящий symbol
+ * этого Актива — «USD₮» с символом U+20AE, и проверка symbol === "USDT"
+ * тихо не сработала бы.
+ */
+export const tonTokens: TokenAsset[] = [
+  {
+    key: "ton:0:b113a994b5024a16719f69139328eb759596c38a25f59028b146fecdc3621dfe",
+    symbol: "USDT",
+    decimals: 6,
+    stable: true,
+    price: { kind: "coin", id: "tether" },
+    contract: "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs",
+  },
+  {
+    // Шесть знаков подтверждены jetton_content.decimals у самого мастера;
+    // Источник сверяет их с чейном и падает на расхождении.
+    key: "ton:0:086fa2a675f74347b08dd4606a549b8fdb98829cb282bc1949d3b12fbaed9dcc",
+    symbol: "USDe",
+    decimals: 6,
+    stable: true,
+    price: { kind: "coin", id: "ethena-usde" },
+    contract: "EQAIb6KmdfdDR7CN1GBqVJuP25iCnLKCvBlJ07Evuu2dzP5f",
+  },
+];
+
+
+/**
+ * Сети, опрашиваемые по умолчанию. Выключить лишнюю можно флагом enabled
+ * в личной конфигурации — переписывать ради этого весь список не нужно.
+ */
+export const networks: NetworkConfig[] = [ethereum, arbitrum, base, bsc, polygon, optimism];
+
+/**
+ * Активы перп-дексов приходят списком, которого мы не знаем заранее, поэтому
+ * их стабильность объявляется здесь, а не угадывается по symbol. Регистр
+ * значащий: Hyperliquid называет Ethena USDe символом USDE, а не USDe.
+ */
+export const stableSymbols: string[] = ["USDC", "USDT", "USDT0", "USDH", "USDE"];
+
+/**
+ * Личная конфигурация — набор ПЕРЕОПРЕДЕЛЕНИЙ, а не полная копия. Всё, чего
+ * она не назвала, берётся из выверенных справочных данных выше.
+ *
+ * Так сделано потому, что полная копия устаревает молча: Актив, добавленный
+ * в репозиторий, до владельца не доезжает, и средства на нём просто перестают
+ * считаться при формально полном Снимке.
+ */
+export type PersonalConfig = Partial<Config>;
+
+/** Справочная таблица и её человеческое название — для честного отчёта о подмене. */
+const REFERENCE = [
+  ["networks", "Сети"],
+  ["tronTokens", "Активы Tron"],
+  ["solanaTokens", "Активы Solana"],
+  ["tonTokens", "Активы TON"],
+  ["stableSymbols", "Стабильные Активы перп-дексов"],
+] as const;
+
+/**
+ * Достраивает личную конфигурацию до полной справочными данными.
+ *
+ * Подменённые таблицы возвращаются отдельным списком: подмена — законный
+ * приём (свой узел, выключенная Сеть), но она означает, что новые Активы
+ * из репозитория в эту таблицу больше не попадут, и знать об этом владелец
+ * должен, а не выяснять по пропавшим средствам.
+ */
+export function withReference(personal: PersonalConfig): {
+  config: Config;
+  overrides: string[];
+} {
+  return {
+    config: {
+      ...personal,
+      // Адресов в личной конфигурации может не быть вовсе: Список отслеживания
+      // ведётся в браузере, а файл для него — только зерно (ADR-0005).
+      evmAddresses: personal.evmAddresses ?? [],
+      networks: personal.networks ?? networks,
+      tronTokens: personal.tronTokens ?? tronTokens,
+      solanaTokens: personal.solanaTokens ?? solanaTokens,
+      tonTokens: personal.tonTokens ?? tonTokens,
+      stableSymbols: personal.stableSymbols ?? stableSymbols,
+    },
+    overrides: REFERENCE.filter(([field]) => personal[field] !== undefined).map(([, title]) => title),
+  };
+}
