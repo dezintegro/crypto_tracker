@@ -1,9 +1,17 @@
+// Сборка сервера смотрит в СОБРАННЫЙ домен, а не в исходники: tsc
+// отказывается эмитить файлы вне своего rootDir. Проверка типов и тесты
+// по-прежнему идут по исходникам — там пересборка соседа не нужна.
 {
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "noEmit": false,
     "outDir": "dist",
-    "rootDir": "src"
+    "rootDir": "src",
+    "paths": {
+      "@crypto-tracker/domain/*": [
+        "../../packages/domain/dist/*"
+      ]
+    }
   },
   "exclude": [
     "src/**/*.test.ts"

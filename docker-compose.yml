@@ -30,6 +30,9 @@ services:
       CREDENTIALS_ENCRYPTION_KEY: ${CREDENTIALS_ENCRYPTION_KEY:?нужен ключ шифрования учётных данных}
       COINGECKO_API_KEY: ${COINGECKO_API_KEY:-}
       TONCENTER_API_KEY: ${TONCENTER_API_KEY:-}
+      # Кому браузер разрешит обращаться к API, через запятую. Пусто —
+      # из браузера не ходят вовсе.
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
       PORT: 3001
     depends_on:
       postgres:
@@ -49,6 +52,11 @@ services:
       args:
         VITE_COINGECKO_API_KEY: ${VITE_COINGECKO_API_KEY:-}
         VITE_TONCENTER_API_KEY: ${VITE_TONCENTER_API_KEY:-}
+        # Адрес API и токен попадают в бандл — без них кнопки переезда
+        # Списка на странице Адресов не будет вовсе. Не заданы — значит
+        # переезд делается из локального pnpm dev, а не из контейнера.
+        VITE_API_URL: ${VITE_API_URL:-}
+        VITE_API_TOKEN: ${VITE_API_TOKEN:-}
     depends_on:
       - api
     ports:

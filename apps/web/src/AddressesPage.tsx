@@ -16,6 +16,15 @@ import {
   setWallet,
 } from "@crypto-tracker/domain/watchlist";
 import type { Family, WatchedEntry, Watchlist } from "@crypto-tracker/domain/watchlist";
+import {
+  canSend,
+  importMessage,
+  ownerLine,
+  readApiAccess,
+  sendImport,
+} from "./watchlistImport";
+import type { ApiAccess, ImportState, ServerImport } from "./watchlistImport";
+import { formatMoment } from "./format";
 
 /**
  * Страница ведения Списка отслеживания. Адреса владельца — это данные,
@@ -23,14 +32,17 @@ import type { Family, WatchedEntry, Watchlist } from "@crypto-tracker/domain/wat
  * (ADR-0005).
  *
  * Всё, что страница умеет, — менять значение Списка и отдавать его наверх.
- * Ни хранилища, ни сети она не знает.
+ * Хранилища она не знает; сеть знает ровно в одном месте — при переезде
+ * Списка на сервер (ADR-0009), и это единственный запрос, который она делает.
  */
 export function AddressesPage({
   list,
   previous,
   dropped,
   canPersist,
+  serverImport,
   onChange,
+  onImported,
   onBack,
 }: {
   list: Watchlist;
@@ -38,7 +50,10 @@ export function AddressesPage({
   previous: Watchlist | undefined;
   dropped: string[];
   canPersist: boolean;
+  /** Отметка о состоявшемся переезде Списка на сервер, если он был. */
+  serverImport: ServerImport | undefined;
   onChange: (list: Watchlist) => void;
+  onImported: (mark: ServerImport) => void;
   onBack: () => void;
 }) {
   return (
@@ -72,9 +87,11 @@ export function AddressesPage({
         {/* Единственная копия Списка живёт в этом браузере: очистка данных
             сайта или другое устройство — и его нет. Молчать об этом нельзя. */}
         <p className="note">
-          Список хранится в этом браузере и больше нигде. Очистка данных сайта
-          сотрёт его, а на другом устройстве его не будет. Снимите копию —
-          она же переносит Список между браузерами.
+          {serverImport === undefined
+            ? "Список хранится в этом браузере и больше нигде."
+            : "Список хранится в этом браузере, а на сервере лежит его копия — но обратно она сюда не приезжает."}{" "}
+          Очистка данных сайта сотрёт его, а на другом устройстве его не будет.
+          Снимите копию — она же переносит Список между браузерами.
           {previous !== undefined && (
             <>
               {" "}
@@ -89,6 +106,8 @@ export function AddressesPage({
       <AddForm list={list} onChange={onChange} />
 
       <Backup list={list} onChange={onChange} />
+
+      <Handover list={list} serverImport={serverImport} onImported={onImported} />
 
       <section className="panel wide">
         <h2>Перп-дексы</h2>
@@ -272,6 +291,98 @@ function Backup({ list, onChange }: { list: Watchlist; onChange: (list: Watchlis
       {report !== undefined && (
         <p className={failed ? "alert" : "hint"} role={failed ? "alert" : undefined}>
           {report}
+        </p>
+      )}
+    </section>
+  );
+}
+
+/**
+ * Переезд Списка на сервер (ADR-0009). Разовая операция: весь Список уходит
+ * одним запросом и применяется одной транзакцией — половина карты средств
+ * на сервере хуже, чем её отсутствие.
+ *
+ * Хозяин Списка называется прямо: до переезда — этот браузер, после — сервер.
+ * Умолчать об этом нельзя, иначе владелец правит здесь Список, считая, что
+ * правит его у хозяина.
+ */
+function Handover({
+  list,
+  serverImport,
+  onImported,
+}: {
+  list: Watchlist;
+  serverImport: ServerImport | undefined;
+  onImported: (mark: ServerImport) => void;
+}) {
+  // Окружение сборки за время жизни страницы не меняется.
+  const access = useMemo(() => readApiAccess(import.meta.env), []);
+  const [state, setState] = useState<ImportState>({ kind: "idle" });
+
+  // Ни адреса сервера, ни следа прошлого переезда: переезжать некуда,
+  // и ломающейся кнопки здесь не будет — раздела нет вовсе.
+  if (access === undefined && serverImport === undefined) {
+    return null;
+  }
+
+  const send = async (target: ApiAccess): Promise<void> => {
+    setState({ kind: "sending" });
+    const outcome = await sendImport(target, list);
+    if (!outcome.ok) {
+      setState({
+        kind: "failed",
+        reason: outcome.reason,
+        ...(outcome.address === undefined ? {} : { address: outcome.address }),
+      });
+      return;
+    }
+    setState({
+      kind: "done",
+      ...(outcome.imported === undefined ? {} : { imported: outcome.imported }),
+    });
+    // Число берётся у сервера: он один знает, сколько записей у него теперь
+    // живых, — Адрес, воскрешённый из удалённого, мог там уже быть.
+    onImported({
+      at: new Date().toISOString(),
+      count: outcome.imported ?? list.entries.length,
+    });
+  };
+
+  const message = importMessage(state, list.entries.length);
+
+  return (
+    <section className="panel wide">
+      <h2>Список на сервере</h2>
+      <p className="hint">
+        {ownerLine(
+          serverImport === undefined
+            ? undefined
+            : { count: serverImport.count, moment: formatMoment(new Date(serverImport.at)) },
+        )}
+      </p>
+
+      {access === undefined ? (
+        <p className="hint">
+          Адрес сервера в этой сборке не задан — залить отсюда нечем. Пропишите{" "}
+          <code>VITE_API_URL</code> и <code>VITE_API_TOKEN</code>.
+        </p>
+      ) : (
+        <div className="add-row">
+          <button
+            type="button"
+            onClick={() => void send(access)}
+            disabled={!canSend(state, list.entries.length)}
+          >
+            {state.kind === "sending"
+              ? "Заливаю…"
+              : `Залить Список на сервер (${list.entries.length})`}
+          </button>
+        </div>
+      )}
+
+      {message !== undefined && (
+        <p className={message.tone} role={message.tone === "alert" ? "alert" : undefined}>
+          {message.text}
         </p>
       )}
     </section>

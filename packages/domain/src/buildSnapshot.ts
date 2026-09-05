@@ -124,7 +124,30 @@ export async function buildSnapshot(
       ),
     ];
 
-    return { at, holdings, totalValueUsd, unavailableSources, unpricedAssets };
+    // Оценённые площадкой считаются по объявлению Актива, а не по факту
+    // наличия стоимости: Актив, чью котировку площадка не отдала, попадает
+    // в unpricedAssets и повторяться во втором списке не должен.
+    const venuePricedAssets = [
+      ...new Set(
+        holdings
+          .filter(
+            (holding) =>
+              holding.valueUsd !== undefined &&
+              holding.asset.price.kind === "fixed" &&
+              holding.asset.price.venue !== undefined,
+          )
+          .map((holding) => holding.asset.symbol),
+      ),
+    ];
+
+    return {
+      at,
+      holdings,
+      totalValueUsd,
+      unavailableSources,
+      unpricedAssets,
+      venuePricedAssets,
+    };
   } finally {
     clearTimeout(deadline);
   }

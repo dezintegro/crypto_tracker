@@ -10,8 +10,12 @@ WORKDIR /repo
 # на бэковый Снимок оба ключа останутся только на сервере.
 ARG VITE_COINGECKO_API_KEY=""
 ARG VITE_TONCENTER_API_KEY=""
+ARG VITE_API_URL=""
+ARG VITE_API_TOKEN=""
 ENV VITE_COINGECKO_API_KEY=$VITE_COINGECKO_API_KEY
 ENV VITE_TONCENTER_API_KEY=$VITE_TONCENTER_API_KEY
+ENV VITE_API_URL=$VITE_API_URL
+ENV VITE_API_TOKEN=$VITE_API_TOKEN
 
 COPY . .
 RUN pnpm install --frozen-lockfile && pnpm --filter @crypto-tracker/web build

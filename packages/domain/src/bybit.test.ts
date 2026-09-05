@@ -39,6 +39,11 @@ function overview(list: unknown): unknown {
   return ok({ totalEquity: "1", list });
 }
 
+/** Публичные котировки спота: пара и её последняя цена. */
+function tickers(pairs: ReadonlyArray<[string, string]>): unknown {
+  return ok({ list: pairs.map(([symbol, lastPrice]) => ({ symbol, lastPrice })) });
+}
+
 async function read(answers: Record<string, unknown>, stable: string[] = []): Promise<Reading[]> {
   const { context } = transportOf(answers);
   return bybitKeySource(credentials, stable).read(context);
@@ -144,16 +149,85 @@ describe("Источник Bybit", () => {
     expect(reading?.asset.base).toBe("USDC");
   });
 
-  it("монета вне справочника получает тот же ключ и остаётся без цены", async () => {
+  it("монета вне справочника получает тот же ключ и цену от самой биржи", async () => {
     const [reading] = await read({
       "/v5/account/wallet-balance": cleanWallet,
       "/v5/asset/asset-overview": overview([
         { accountType: "FundingAccount", coinDetail: [{ coin: "SERAPH", equity: "42" }] },
       ]),
+      "/v5/market/tickers": tickers([["SERAPHUSDT", "0.1234"]]),
     });
     expect(reading?.asset.key).toBe("bybit:SERAPH");
-    expect(reading?.asset.price).toEqual({ kind: "unknown" });
+    expect(reading?.asset.price).toEqual({ kind: "fixed", priceUsd: 0.1234, venue: "Bybit" });
     expect(reading?.asset.base).toBeUndefined();
+  });
+
+  it("объявленная монета котировку биржи не спрашивает вовсе", async () => {
+    const { context, calls } = transportOf({
+      "/v5/account/wallet-balance": cleanWallet,
+      "/v5/asset/asset-overview": overview([
+        { accountType: "FundingAccount", coinDetail: [{ coin: "BTC", equity: "1" }] },
+      ]),
+    });
+    await bybitKeySource(credentials, []).read(context);
+    expect(calls.some((call) => call.url.includes("tickers"))).toBe(false);
+  });
+
+  it("котировки берутся одним запросом на все незнакомые монеты, а не по одной", async () => {
+    const { context, calls } = transportOf({
+      "/v5/account/wallet-balance": cleanWallet,
+      "/v5/asset/asset-overview": overview([
+        {
+          accountType: "FundingAccount",
+          coinDetail: [
+            { coin: "SERAPH", equity: "1" },
+            { coin: "FLOCK", equity: "2" },
+            { coin: "XO", equity: "3" },
+          ],
+        },
+      ]),
+      "/v5/market/tickers": tickers([
+        ["SERAPHUSDT", "1"],
+        ["FLOCKUSDT", "2"],
+        ["XOUSDT", "3"],
+      ]),
+    });
+    await bybitKeySource(credentials, []).read(context);
+    expect(calls.filter((call) => call.url.includes("tickers"))).toHaveLength(1);
+  });
+
+  it("отказ котировок оставляет Актив без цены, а Источник — доступным", async () => {
+    const readings = await read({
+      "/v5/account/wallet-balance": cleanWallet,
+      "/v5/asset/asset-overview": overview([
+        { accountType: "FundingAccount", coinDetail: [{ coin: "SERAPH", equity: "42" }] },
+      ]),
+      "/v5/market/tickers": new Error("рынок не ответил"),
+    });
+    expect(readings).toHaveLength(1);
+    expect(readings[0]?.asset.price).toEqual({ kind: "unknown" });
+  });
+
+  it("монета без пары к USDT остаётся без цены, а не оценивается наугад", async () => {
+    const [reading] = await read({
+      "/v5/account/wallet-balance": cleanWallet,
+      "/v5/asset/asset-overview": overview([
+        { accountType: "FundingAccount", coinDetail: [{ coin: "OBT", equity: "5" }] },
+      ]),
+      "/v5/market/tickers": tickers([["OBTBTC", "0.5"]]),
+    });
+    expect(reading?.asset.price).toEqual({ kind: "unknown" });
+  });
+
+  it("нулевая котировка не годится: ноль вычел бы Актив из суммы бесследно", async () => {
+    const [reading] = await read({
+      "/v5/account/wallet-balance": cleanWallet,
+      "/v5/asset/asset-overview": overview([
+        { accountType: "FundingAccount", coinDetail: [{ coin: "XO", equity: "5" }] },
+      ]),
+      "/v5/market/tickers": tickers([["XOUSDT", "0"]]),
+    });
+    expect(reading?.asset.price).toEqual({ kind: "unknown" });
   });
 
   it("стабильность объявляется конфигурацией, а не угадывается по символу", async () => {

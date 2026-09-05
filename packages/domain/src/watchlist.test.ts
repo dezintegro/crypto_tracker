@@ -434,7 +434,7 @@ describe("relabel", () => {
     ],
     totalValueUsd: 4_000,
     unavailableSources: [],
-    unpricedAssets: [],
+    unpricedAssets: [], venuePricedAssets: [],
   };
 
   it("подписывает Холдинги ярлыками из Списка, не трогая ни сумму, ни Полноту", () => {

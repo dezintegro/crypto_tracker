@@ -7,7 +7,14 @@ import { applyWatchlist, relabel } from "@crypto-tracker/domain/watchlist";
 import type { Watchlist } from "@crypto-tracker/domain/watchlist";
 import { config, isUsingExampleConfig, referenceOverrides } from "./config";
 import { AddressesPage } from "./AddressesPage";
-import { loadPreviousWatchlist, loadWatchlist, saveWatchlist } from "./watchlistStore";
+import {
+  loadPreviousWatchlist,
+  loadServerImport,
+  loadWatchlist,
+  saveServerImport,
+  saveWatchlist,
+} from "./watchlistStore";
+import type { ServerImport } from "./watchlistImport";
 import { httpTransport } from "./transport";
 import { formatMoment, formatShare, formatUsd } from "./format";
 import { TotalCard } from "./dashboard/TotalCard";
@@ -69,6 +76,11 @@ export function App() {
   // Список до последней правки: неверное движение отменяется, а не
   // восстанавливается по памяти.
   const [previous, setPrevious] = useState<Watchlist | undefined>(() => loadPreviousWatchlist());
+  // Состоялся ли переезд Списка на сервер (ADR-0009). Хранилище знает об этом
+  // одно место — watchlistStore, как и о самом Списке.
+  const [serverImport, setServerImport] = useState<ServerImport | undefined>(() =>
+    loadServerImport(),
+  );
 
   const effectiveConfig = useMemo(() => applyWatchlist(config, stored.list), [stored.list]);
   // Читалка берёт конфигурацию из ссылки: пересобирать refresh на каждую
@@ -117,6 +129,11 @@ export function App() {
     setCanPersist(saveWatchlist(list));
   }, []);
 
+  const markImported = useCallback((mark: ServerImport) => {
+    saveServerImport(mark);
+    setServerImport(mark);
+  }, []);
+
   // Ярлыки Кошельков берутся из Списка, а не из Снимка: переименование
   // Кошелька видно сразу и не стоит похода в сеть — ярлык подписывает Адрес
   // и ни на один остаток не влияет (CONTEXT.md, «Кошелёк»).
@@ -151,7 +168,9 @@ export function App() {
         previous={previous}
         dropped={stored.dropped}
         canPersist={canPersist}
+        serverImport={serverImport}
         onChange={changeWatchlist}
+        onImported={markImported}
         onBack={() => {
           window.location.hash = "#/";
         }}

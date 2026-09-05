@@ -1,6 +1,8 @@
 import { decodeWatchlist, encodeWatchlist, watchlistFromConfig } from "@crypto-tracker/domain/watchlist";
 import type { Watchlist } from "@crypto-tracker/domain/watchlist";
 import type { Config } from "@crypto-tracker/domain/types";
+import { decodeServerImport, encodeServerImport } from "./watchlistImport";
+import type { ServerImport } from "./watchlistImport";
 
 /**
  * Единственное место, знающее про localStorage, — как transport.ts знает
@@ -20,6 +22,12 @@ const KEY = "crypto-tracker/watchlist/v1";
  * от неё защищает только копия, вынесенная наружу.
  */
 const PREVIOUS_KEY = "crypto-tracker/watchlist/previous/v1";
+
+/**
+ * Отметка о состоявшемся переезде Списка на сервер (ADR-0009). Лежит рядом
+ * со Списком, потому что говорит о нём же — кто ему хозяин.
+ */
+const IMPORTED_KEY = "crypto-tracker/watchlist/imported/v1";
 
 export type Loaded = {
   list: Watchlist;
@@ -82,6 +90,31 @@ export function loadPreviousWatchlist(): Watchlist | undefined {
     return raw === null ? undefined : decodeWatchlist(raw)?.list;
   } catch {
     return undefined;
+  }
+}
+
+/**
+ * Состоялся ли переезд Списка на сервер. Отметка переживает перезагрузку:
+ * без неё страница после каждой снова объявляла бы хозяином браузер.
+ */
+export function loadServerImport(): ServerImport | undefined {
+  try {
+    return decodeServerImport(window.localStorage.getItem(IMPORTED_KEY));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Запомнить переезд. Недоступное хранилище здесь не беда, о которой надо
+ * кричать отдельно: о нём уже сказано по поводу самого Списка, а забытая
+ * отметка всего лишь предложит залить ещё раз и получить внятный отказ.
+ */
+export function saveServerImport(mark: ServerImport): void {
+  try {
+    window.localStorage.setItem(IMPORTED_KEY, encodeServerImport(mark));
+  } catch {
+    // Хранилища нет — переезд от этого не отменяется, он уже на сервере.
   }
 }
 

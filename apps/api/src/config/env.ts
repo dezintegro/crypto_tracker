@@ -8,6 +8,12 @@ export type Env = {
   apiToken: string;
   credentialsKey: Buffer;
   port: number;
+  /**
+   * Кому браузер разрешит обращаться к API. Пустой список означает, что
+   * из браузера к серверу не ходят вовсе, — это законное состояние: фронт
+   * этапа считает Портфель сам, и обращение к API у него ровно одно.
+   */
+  allowedOrigins: string[];
 };
 
 function required(name: string): string {
@@ -37,5 +43,20 @@ export function readEnv(): Env {
     apiToken: required("API_TOKEN"),
     credentialsKey: readCredentialsKey(),
     port: Number(process.env.PORT ?? 3001),
+    allowedOrigins: readOrigins(),
   };
+}
+
+/**
+ * Список через запятую. Звёздочка не поддерживается намеренно: заголовок
+ * Authorization требует поимённого разрешения, а «всем можно» на сервере
+ * с картой чужих денег — не то умолчание, которое стоит делать удобным.
+ */
+function readOrigins(name = "ALLOWED_ORIGINS"): string[] {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return [];
+  return raw
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter((origin) => origin !== "");
 }

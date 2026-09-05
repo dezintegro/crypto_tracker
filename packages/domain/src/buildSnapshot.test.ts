@@ -497,6 +497,54 @@ describe("Полнота", () => {
     expect(snapshot.totalValueUsd).toBe(0);
   });
 
+  it("перечисляет отдельно Активы, оценённые котировкой самой площадки", async () => {
+    const envelope = (result: unknown): unknown => ({ retCode: 0, retMsg: "OK", result });
+    const snapshot = await buildSnapshot(
+      {
+        ...config,
+        evmAddresses: [],
+        bybit: { apiKey: "ключ", apiSecret: "секрет" },
+      },
+      fakeTransport({
+        "/v5/account/wallet-balance": envelope({ list: [] }),
+        "/v5/asset/asset-overview": envelope({
+          list: [
+            {
+              accountType: "FundingAccount",
+              coinDetail: [
+                { coin: "USDT", equity: "10" },
+                { coin: "SERAPH", equity: "42" },
+              ],
+            },
+          ],
+        }),
+        "/v5/market/tickers": envelope({ list: [{ symbol: "SERAPHUSDT", lastPrice: "0.5" }] }),
+        [PRICES]: { tether: { usd: 1 } },
+      }),
+      noWait,
+    );
+
+    // USDT объявлен в справочнике и оценён общим источником цен, SERAPH —
+    // словом самой биржи. Сумма верна в обоих случаях, но держатся они
+    // на разном, и Снимок это различает.
+    expect(snapshot.venuePricedAssets).toEqual(["SERAPH"]);
+    expect(snapshot.unpricedAssets).toEqual([]);
+    expect(snapshot.totalValueUsd).toBe(31);
+  });
+
+  it("не перечисляет оценённых площадкой, когда таких нет", async () => {
+    const snapshot = await buildSnapshot(
+      config,
+      fakeTransport({
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
+        [PRICES]: { ethereum: { usd: 2000 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.venuePricedAssets).toEqual([]);
+  });
+
   it("не перечисляет Активы без цены, когда цены известны", async () => {
     const snapshot = await buildSnapshot(
       config,

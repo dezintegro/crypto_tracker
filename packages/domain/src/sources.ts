@@ -1631,7 +1631,7 @@ function hyperliquidSource(addresses: WatchedAddress[], stableSymbols: string[])
             }
             const priceUsd = spotPrices.get(token);
             if (priceUsd !== undefined) {
-              price = { kind: "fixed", priceUsd };
+              price = { kind: "fixed", priceUsd, venue: "Hyperliquid" };
             }
           }
 
@@ -1750,7 +1750,10 @@ async function lighterDetails(context: ReadContext): Promise<Map<number, Lighter
       decimals: detail.decimals,
       // Пустая строка и "0.000000" дают Number 0, который проходит isFinite.
       // Оценить сто долларов в ноль хуже, чем честно оставить без стоимости.
-      price: Number.isFinite(priceUsd) && priceUsd > 0 ? { kind: "fixed", priceUsd } : { kind: "unknown" },
+      price:
+        Number.isFinite(priceUsd) && priceUsd > 0
+          ? { kind: "fixed", priceUsd, venue: "Lighter" }
+          : { kind: "unknown" },
     });
   }
   return details;

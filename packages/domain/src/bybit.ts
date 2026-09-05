@@ -1,5 +1,5 @@
 import { toMinorUnitsFromText } from "./decimal";
-import type { Asset, ReadContext, Reading, Source } from "./types";
+import type { Asset, PriceRef, ReadContext, Reading, Source } from "./types";
 
 /**
  * Bybit — Источник вида «биржа»: читается по ключу, Адреса у него нет вовсе.
@@ -247,10 +247,27 @@ function readEquityUnit(extMap: unknown): string | undefined {
   return typeof unit === "string" && unit !== "" ? unit : undefined;
 }
 
-/** Монета биржи как Актив. Справочник обогащает, но не пропускает. */
-function bybitAsset(coin: string, stableSymbols: string[]): Asset {
+/**
+ * Монета биржи как Актив. Справочник обогащает, но не пропускает: монета
+ * без записи получает тот же ключ и остаётся Активом, а не выпадает.
+ *
+ * Цена берётся у CoinGecko, если идентификатор объявлен, и у самой биржи,
+ * если нет. Второе — не запасной путь, а основной: на живом аккаунте почти
+ * ни одной монеты в справочнике нет, и без котировок площадки биржа приехала
+ * бы в Снимок практически целиком без стоимости (ADR-0012).
+ */
+function bybitAsset(coin: string, stableSymbols: string[], venuePrices: Map<string, number>): Asset {
   const base = BASE_ASSETS[coin];
   const coinId = COIN_IDS[coin];
+  const venuePrice = venuePrices.get(coin);
+
+  let price: PriceRef = { kind: "unknown" };
+  if (coinId !== undefined) {
+    price = { kind: "coin", id: coinId };
+  } else if (venuePrice !== undefined) {
+    price = { kind: "fixed", priceUsd: venuePrice, venue: "Bybit" };
+  }
+
   return {
     // Ключ выводится механически и не меняется, когда монету впишут
     // в справочник: он и внешний ключ всей истории тоже.
@@ -259,8 +276,48 @@ function bybitAsset(coin: string, stableSymbols: string[]): Asset {
     decimals: WORKING_DECIMALS,
     stable: stableSymbols.includes(coin),
     ...(base === undefined ? {} : { base }),
-    price: coinId === undefined ? { kind: "unknown" } : { kind: "coin", id: coinId },
+    price,
   };
+}
+
+/**
+ * Котировки спота Bybit к USDT. Берутся ОДНИМ запросом на весь рынок,
+ * а не по монете: незнакомых монет на живом аккаунте два десятка, и запрос
+ * на каждую упёрся бы в лимиты ради того же самого ответа.
+ *
+ * Приближение названо вслух: пара котируется к USDT, а не к доллару. Разница
+ * обычно в сотых долях процента, но в отвязку USDT она станет настоящей.
+ *
+ * Эндпоинт публичный, подписи не требует.
+ */
+async function bybitSpotPrices(
+  credentials: BybitCredentials,
+  context: ReadContext,
+): Promise<Map<string, number>> {
+  const host = credentials.host ?? DEFAULT_HOST;
+  const response = await context.transport(`${host}/v5/market/tickers?category=spot`, {
+    method: "GET",
+    signal: context.signal,
+  });
+
+  const list = (unwrap(response) as { list?: unknown }).list;
+  const prices = new Map<string, number>();
+  if (!Array.isArray(list)) return prices;
+
+  for (const raw of list) {
+    const row = raw as { symbol?: unknown; lastPrice?: unknown };
+    if (typeof row.symbol !== "string" || typeof row.lastPrice !== "string") continue;
+    if (!row.symbol.endsWith("USDT")) continue;
+
+    const coin = row.symbol.slice(0, -"USDT".length);
+    const priceUsd = Number(row.lastPrice);
+    // Ноль и нечитаемое не годятся: оценить средства в ноль хуже, чем честно
+    // оставить их без стоимости — ноль вычел бы Актив из суммы бесследно.
+    if (coin !== "" && Number.isFinite(priceUsd) && priceUsd > 0) {
+      prices.set(coin, priceUsd);
+    }
+  }
+  return prices;
 }
 
 /**
@@ -332,6 +389,23 @@ export function bybitKeySource(credentials: BybitCredentials, stableSymbols: str
       }
 
       const readings: Reading[] = [];
+      // Котировки спрашиваются лениво и однажды: если все монеты объявлены
+      // в справочнике, лишний запрос не нужен вовсе.
+      let venuePrices: Map<string, number> | undefined;
+      const pricesFor = async (coin: string): Promise<Map<string, number>> => {
+        if (COIN_IDS[coin] !== undefined) return new Map();
+        if (venuePrices === undefined) {
+          try {
+            venuePrices = await bybitSpotPrices(credentials, context);
+          } catch {
+            // Отказ котировок — не отказ Источника: остатки прочитаны,
+            // а Актив без цены честно виден в unpricedAssets.
+            venuePrices = new Map();
+          }
+        }
+        return venuePrices;
+      };
+
       for (const raw of accounts) {
         const account = raw as AccountRow;
         const type = account.accountType;
@@ -354,7 +428,7 @@ export function bybitKeySource(credentials: BybitCredentials, stableSymbols: str
           }
 
           readings.push({
-            asset: bybitAsset(value.coin, stableSymbols),
+            asset: bybitAsset(value.coin, stableSymbols, await pricesFor(value.coin)),
             amount: toMinorUnitsFromText(value.equity, WORKING_DECIMALS),
             account: category === undefined ? title : `${title} · ${category}`,
           });
