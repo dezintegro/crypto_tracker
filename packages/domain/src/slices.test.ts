@@ -117,7 +117,7 @@ const snapshot: Snapshot = {
   holdings,
   totalValueUsd: 5000,
   unavailableSources: [],
-  unpricedAssets: [], venuePricedAssets: [],
+  unpricedAssets: [], venuePricedAssets: [], priceFailures: [],
 };
 
 describe("разрез на стабильные и волатильные", () => {
@@ -638,7 +638,7 @@ function snapshotOf(list: Holding[]): Snapshot {
     holdings: list,
     totalValueUsd: list.reduce((total, holding) => total + (holding.valueUsd ?? 0), 0),
     unavailableSources: [],
-    unpricedAssets: [], venuePricedAssets: [],
+    unpricedAssets: [], venuePricedAssets: [], priceFailures: [],
   };
 }
 
@@ -938,7 +938,7 @@ describe("долларовый Актив без привязки к долла�
     holdings,
     totalValueUsd: holdings.reduce((sum, one) => sum + (one.valueUsd ?? 0), 0),
     unavailableSources: [],
-    unpricedAssets: [], venuePricedAssets: [],
+    unpricedAssets: [], venuePricedAssets: [], priceFailures: [],
   });
 
   it("входит в стабильную долю целиком", () => {

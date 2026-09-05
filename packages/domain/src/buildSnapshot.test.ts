@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { decodeFunctionData, encodeFunctionResult, parseAbi } from "viem";
+import { toDecimalText, toMinorUnitsFromText } from "./decimal";
 import { buildSnapshot, createPriceCache } from "./buildSnapshot";
 import { HttpError } from "./httpError";
 import type {
@@ -4247,5 +4248,78 @@ describe("TON", () => {
       secondRaw,
     ]);
     expect(snapshot.unavailableSources).toEqual([]);
+  });
+});
+
+describe("отказ источника цен отличается от незнакомого Актива", () => {
+  it("сбой источника цен попадает в отказы, а не растворяется в Активах без цены", async () => {
+    const snapshot = await buildSnapshot(
+      config,
+      fakeTransport({
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
+        [PRICES]: () => {
+          throw new Error("429 Too Many Requests");
+        },
+      }),
+      noWait,
+    );
+
+    // ETH объявлен с идентификатором цены, и цену не удалось получить —
+    // значит сумма занижена на неизвестную величину, и Снимок неполон.
+    expect(snapshot.unpricedAssets).toEqual(["ETH"]);
+    expect(snapshot.priceFailures).toHaveLength(1);
+    expect(snapshot.priceFailures[0]?.reason).toMatch(/429/);
+  });
+
+  it("источник цен ответил и Актива не знает — это не отказ", async () => {
+    const snapshot = await buildSnapshot(
+      config,
+      fakeTransport({
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
+        // Ответ пришёл, записи об ethereum в нём нет.
+        [PRICES]: {},
+      }),
+      noWait,
+    );
+
+    expect(snapshot.unpricedAssets).toEqual(["ETH"]);
+    expect(snapshot.priceFailures).toEqual([]);
+  });
+
+  it("цены получены — отказов нет", async () => {
+    const snapshot = await buildSnapshot(
+      config,
+      fakeTransport({
+        "ethereum-rpc.publicnode.com": evmBalances([1_500_000_000_000_000_000n]),
+        [PRICES]: { ethereum: { usd: 2000 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.priceFailures).toEqual([]);
+  });
+});
+
+describe("граница с хранилищем", () => {
+  it("количество переводится в точную десятичную запись без потерь", () => {
+    expect(toDecimalText(1_500_000_000_000_000_000n, 18)).toBe("1.5");
+    expect(toDecimalText(1003770000000000n, 18)).toBe("0.00100377");
+    expect(toDecimalText(1n, 18)).toBe("0.000000000000000001");
+    expect(toDecimalText(0n, 18)).toBe("0");
+    expect(toDecimalText(123456n, 6)).toBe("0.123456");
+    expect(toDecimalText(1_000_000n, 6)).toBe("1");
+  });
+
+  it("возвращается тем же числом обратно", () => {
+    for (const amount of [0n, 1n, 999n, 123_456_789_012_345_678n, 10n ** 30n]) {
+      expect(toMinorUnitsFromText(toDecimalText(amount, 18), 18)).toBe(amount);
+    }
+  });
+
+  it("количество больше 64 бит переживает круг: bigint в базе не помещается", () => {
+    // 9.2·10^18 — предел bigint Postgres; остаток ETH с восемнадцатью знаками
+    // выходит за него на обычной сумме.
+    const huge = 12_345_678_000_000_000_000_000n;
+    expect(toMinorUnitsFromText(toDecimalText(huge, 18), 18)).toBe(huge);
   });
 });

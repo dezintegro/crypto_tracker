@@ -87,7 +87,7 @@ export async function buildSnapshot(
 
     // Недоступность источника цен не делает Источники недоступными:
     // Холдинги остаются в Снимке с количеством и без стоимости.
-    await fillPriceCache(
+    const priceFailures = await fillPriceCache(
       read.map(({ reading }) => reading.asset.price),
       (url) => withRetry(() => transport(url, { signal: controller.signal }), retry),
       priceCache,
@@ -147,6 +147,7 @@ export async function buildSnapshot(
       unavailableSources,
       unpricedAssets,
       venuePricedAssets,
+      priceFailures,
     };
   } finally {
     clearTimeout(deadline);

@@ -1,3 +1,4 @@
+import type { PriceSourceFailure } from "./prices";
 import type { Sleep } from "./retry";
 import type { SolanaTokenStandard } from "./solanaAddress";
 
@@ -217,6 +218,14 @@ export type Snapshot = {
    * в справочник (ADR-0012).
    */
   venuePricedAssets: string[];
+  /**
+   * Отказы источника цен: он не ответил вовсе. Отличается от Актива
+   * в `unpricedAssets` тем, ЧТО означает: там источник ответил и такого
+   * Актива не знает — сумма честна и недостача видна поимённо, — а здесь
+   * сумма занижена на неизвестную величину. Непустой список означает, что
+   * Снимок неполон (CONTEXT.md, «Полнота»).
+   */
+  priceFailures: PriceSourceFailure[];
 };
 
 export type Unavailable = {

@@ -48,3 +48,23 @@ export function toMinorUnitsFromText(text: string, decimals: number): bigint {
   const scaled = fraction.slice(0, decimals).padEnd(decimals, "0");
   return BigInt(`${sign}${whole}${scaled}`);
 }
+
+/**
+ * Количество — в точную десятичную запись, без потерь. Нужна на границе
+ * с хранилищем: база говорит десятичными числами, домен — целыми
+ * в минимальных единицах, и преобразование между ними должно быть ровно
+ * одно и точное (ADR-0003).
+ *
+ * Хвостовые нули обрезаются: `NUMERIC` сохранил бы их в своём масштабе,
+ * и одно и то же количество выглядело бы в истории по-разному.
+ */
+export function toDecimalText(amount: bigint, decimals: number): string {
+  if (!Number.isInteger(decimals) || decimals < 0) {
+    throw new Error(`Число знаков Актива должно быть целым неотрицательным: ${decimals}`);
+  }
+  const sign = amount < 0n ? "-" : "";
+  const digits = (amount < 0n ? -amount : amount).toString().padStart(decimals + 1, "0");
+  const whole = digits.slice(0, digits.length - decimals);
+  const fraction = digits.slice(digits.length - decimals).replace(/0+$/, "");
+  return fraction === "" ? `${sign}${whole}` : `${sign}${whole}.${fraction}`;
+}

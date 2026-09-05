@@ -15,6 +15,15 @@ export function createPriceCache(): PriceCache {
   return new Map();
 }
 
+/**
+ * Отказ источника цен: он не ответил вовсе — сбой, лимит, таймаут.
+ * Это НЕ то же самое, что «ответил и такого Актива не знает»: первое означает,
+ * что сумма занижена на неизвестную величину, и Снимок непригоден; второе —
+ * что Актив честно виден без стоимости, и Снимок остаётся полным
+ * (CONTEXT.md, «Полнота»).
+ */
+export type PriceSourceFailure = { what: string; reason: string };
+
 /** Цена, которую нужно спрашивать у источника цен. */
 type FetchedPriceRef = Extract<PriceRef, { kind: "coin" | "contract" }>;
 
@@ -79,7 +88,8 @@ export async function fillPriceCache(
   fetchPrices: PriceFetch,
   cache: PriceCache,
   nowMs: number,
-): Promise<void> {
+): Promise<PriceSourceFailure[]> {
+  const failures: PriceSourceFailure[] = [];
   const missing = new Map<string, FetchedPriceRef>();
   for (const ref of refs) {
     // Цена, известная без запроса, и цена, которую спрашивать негде,
@@ -94,7 +104,7 @@ export async function fillPriceCache(
     }
   }
   if (missing.size === 0) {
-    return;
+    return failures;
   }
 
   const coinIds: string[] = [];
@@ -122,8 +132,14 @@ export async function fillPriceCache(
           cache.set(priceKey({ kind: "coin", id }), { priceUsd, fetchedAtMs: nowMs });
         }
       }
-    } catch {
-      // Отсутствие цены видно по Снимку: Актив попадёт в unpricedAssets.
+    } catch (cause) {
+      // Отказ запоминается, а не проглатывается: без него «сумма занижена
+      // из-за сбоя» неотличима от «источник цен такого Актива не знает»,
+      // а решается по этому различию — годится Снимок в историю или нет.
+      failures.push({
+        what: `цены монет (${coinIds.length})`,
+        reason: cause instanceof Error ? cause.message : String(cause),
+      });
     }
   }
 
@@ -148,8 +164,13 @@ export async function fillPriceCache(
           });
         }
       }
-    } catch {
-      // То же: молчаливого занижения не происходит, Активы уйдут в unpricedAssets.
+    } catch (cause) {
+      failures.push({
+        what: `цены токенов ${platform} (${contracts.length})`,
+        reason: cause instanceof Error ? cause.message : String(cause),
+      });
     }
   }
+
+  return failures;
 }

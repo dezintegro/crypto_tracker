@@ -18,6 +18,8 @@ model User {
   credentials ApiCredential[]
   addresses   WatchedAddress[]
   perpDexes   EnabledPerpDex[]
+  attempts    Attempt[]
+  snapshots   Snapshot[]
 
   @@map("users")
 }
@@ -74,4 +76,120 @@ model EnabledPerpDex {
 
   @@unique([userId, dex])
   @@map("enabled_perp_dexes")
+}
+
+/// Попытка — сборка Снимка: один обход всех Источников от запуска до исхода.
+/// Исхода два и между ними ничего. Удачная порождает Снимок один к одному,
+/// неудачная остаётся записью с причиной и прочитанных количеств НЕ хранит:
+/// данные, которые лежат, рано или поздно покажут как состояние Портфеля
+/// (ADR-0011).
+model Attempt {
+  id         String    @id @default(uuid())
+  userId     String    @map("user_id")
+  user       User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  startedAt  DateTime  @default(now()) @map("started_at")
+  finishedAt DateTime? @map("finished_at")
+  /// "snapshot" — вышел Снимок, "failed" — не вышел.
+  outcome    String?
+  /// Почему не вышло. У удачной Попытки пусто.
+  reason     String?
+
+  failures AttemptFailure[]
+  snapshot Snapshot?
+
+  @@index([userId, startedAt])
+  @@map("attempts")
+}
+
+/// Что именно не вышло в Попытке: Источник не ответил или источник цен
+/// отказал по Активу. Это диагностика, а не история Портфеля, и смешивать
+/// её со Снимками нельзя — иначе планка Полноты обесценится.
+model AttemptFailure {
+  id        String  @id @default(uuid())
+  attemptId String  @map("attempt_id")
+  attempt   Attempt @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+  /// "source" — не ответил Источник, "price" — отказал источник цен.
+  kind      String
+  /// Идентификатор Источника либо ключ Актива.
+  subject   String
+  reason    String
+
+  @@index([attemptId])
+  @@map("attempt_failures")
+}
+
+/// Снимок — состояние Портфеля на момент времени. Исход Попытки, один
+/// к одному: отдельной сущностью он не заводится, потому что Снимка
+/// без Попытки не бывает.
+model Snapshot {
+  id        String   @id @default(uuid())
+  attemptId String   @unique @map("attempt_id")
+  attempt   Attempt  @relation(fields: [attemptId], references: [id], onDelete: Cascade)
+  userId    String   @map("user_id")
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  takenAt   DateTime @map("taken_at")
+  /// Итог хранится, чтобы график за год не собирался из миллиона строк.
+  /// Стоимость каждого Холдинга не хранится — она выводится из количества
+  /// и цены.
+  totalUsd  Decimal  @map("total_usd") @db.Decimal
+
+  holdings Holding[]
+  prices   SnapshotPrice[]
+
+  @@index([userId, takenAt])
+  @@map("snapshots")
+}
+
+/// Средства владельца в Источнике на момент Снимка.
+///
+/// Количество лежит точным NUMERIC без указания точности: Postgres хранит
+/// ровно то, что дали, и не округляет. `decimals` не хранятся — десятичное
+/// число самодостаточно (ADR-0003). `symbol` хранится: Активы обнаруживаются
+/// в рантайме — токен пары протокола вне таблиц, монета биржи по символу, —
+/// и для таких строк взять его потом будет неоткуда.
+///
+/// Ярлык Кошелька и название Источника НЕ хранятся: они подставляются при
+/// чтении из Списка и конфигурации, поэтому переименование Кошелька
+/// применяется ко всей истории.
+model Holding {
+  id         String   @id @default(uuid())
+  snapshotId String   @map("snapshot_id")
+  snapshot   Snapshot @relation(fields: [snapshotId], references: [id], onDelete: Cascade)
+  sourceId   String   @map("source_id")
+  /// Вид Источника строкой, а не перечислением: четвёртый вид уже в очереди,
+  /// и каждый следующий не должен быть миграцией.
+  sourceKind String   @map("source_kind")
+  address    String?
+  /// Подпись счёта внутри Источника: «торговый», «бот · DCA Bot»,
+  /// «WETH/USDC 0,01 %, вне диапазона». Настоящие данные Холдинга, а не
+  /// ярлык из справочника, поэтому хранятся.
+  account    String?
+  /// Размещение: idle / working / accrued. Пока домен его не проставляет —
+  /// колонка ждёт чтения протоколов, а не заполняется догадкой.
+  placement  String?
+  assetKey   String   @map("asset_key")
+  symbol     String
+  amount     Decimal  @db.Decimal
+
+  @@index([snapshotId])
+  @@index([assetKey])
+  @@map("holdings")
+}
+
+/// Цена — свойство пары «Снимок + Актив», а не Холдинга: один ETH лежит
+/// в шести Сетях, и в Холдинге цена продублировалась бы шесть раз и могла
+/// разойтись. Отсюда же берётся проверка Полноты: Холдинг с ненулевым
+/// количеством без строки цены и есть непригодный Снимок.
+model SnapshotPrice {
+  id         String   @id @default(uuid())
+  snapshotId String   @map("snapshot_id")
+  snapshot   Snapshot @relation(fields: [snapshotId], references: [id], onDelete: Cascade)
+  assetKey   String   @map("asset_key")
+  priceUsd   Decimal  @map("price_usd") @db.Decimal
+  /// Кто дал цену: "coingecko" или "venue". Без этого скачок в истории при
+  /// объявлении Актива — смена источника цены — был бы необъясним.
+  origin     String
+
+  @@unique([snapshotId, assetKey])
+  @@map("snapshot_prices")
 }
