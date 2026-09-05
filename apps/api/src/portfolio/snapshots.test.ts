@@ -148,6 +148,24 @@ describe("эндпоинты Снимка", () => {
     );
   });
 
+  it("пыль на счету читается из базы наравне с целой монетой", async () => {
+    // Decimal переходит на экспоненциальную запись («1e-7») ниже миллионной
+    // доли, и разбор десятичной дроби на ней спотыкался: настоящий счёт
+    // такую пыль приносит постоянно, а моки — нет.
+    answers = answersWith("0.0000001");
+    const result = await snap();
+
+    expect(result.outcome).toBe("stored");
+    if (result.outcome !== "stored") return;
+    expect(result.snapshot.holdings[0]?.amount.decimal).toBe("0.0000001");
+
+    // И то же самое на обратном пути, из базы: Снимок читается целиком.
+    const back = (await latest()).body as LatestResponse;
+    expect(back.outcome).toBe("snapshot");
+    if (back.outcome !== "snapshot") return;
+    expect(back.snapshot.holdings[0]?.amount.decimal).toBe("0.0000001");
+  });
+
   it("порог свежести отдаёт готовый Снимок, не ходя в сеть", async () => {
     const first = await snap();
     if (first.outcome !== "stored") throw new Error("Снимок не попал в историю");

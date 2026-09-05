@@ -100,7 +100,13 @@ export class SnapshotStoreService {
         account: string | null;
         assetKey: string;
         symbol: string;
-        amount: { toString(): string };
+        /**
+         * `toString()` у Decimal переходит на экспоненциальную запись
+         * («1e-7») на малых величинах, а `toFixed()` — никогда. Пыль
+         * на счету — обычное дело, и разбирать её обязаны те же правила,
+         * что и целый ETH.
+         */
+        amount: { toFixed(): string };
       }>;
       prices: Array<{ assetKey: string; priceUsd: { toString(): string } }>;
     },
@@ -115,7 +121,8 @@ export class SnapshotStoreService {
 
     const holdings: Holding[] = row.holdings.map((holding) => {
       const asset = restoreAsset(known, holding.assetKey, holding.symbol);
-      const amount = restoreAmount(holding.amount.toString());
+      const decimal = holding.amount.toFixed();
+      const amount = restoreAmount(decimal);
       const priceUsd = prices.get(holding.assetKey);
       return {
         sourceId: holding.sourceId,
@@ -133,7 +140,7 @@ export class SnapshotStoreService {
         amount,
         priceUsd,
         valueUsd:
-          priceUsd === undefined ? undefined : Number(holding.amount.toString()) * priceUsd,
+          priceUsd === undefined ? undefined : Number(decimal) * priceUsd,
       };
     });
 
