@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { networks, solanaTokens, stableSymbols, tonTokens, tronTokens, withReference } from "./assets";
-import { listSources } from "./domain/sources";
-import type { TokenAsset } from "./domain/types";
+import { listSources } from "./sources";
+import type { TokenAsset } from "./types";
 
 /**
  * Справочные данные проверяются как данные: не «работает ли код», а «то ли

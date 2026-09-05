@@ -14,8 +14,8 @@ import {
   setPerp,
   setPerpDex,
   setWallet,
-} from "./domain/watchlist";
-import type { Family, WatchedEntry, Watchlist } from "./domain/watchlist";
+} from "@crypto-tracker/domain/watchlist";
+import type { Family, WatchedEntry, Watchlist } from "@crypto-tracker/domain/watchlist";
 
 /**
  * Страница ведения Списка отслеживания. Адреса владельца — это данные,

@@ -1,4 +1,4 @@
-import type { Config, NetworkConfig, SolanaTokenAsset, TokenAsset } from "./domain/types";
+import type { Config, NetworkConfig, SolanaTokenAsset, TokenAsset } from "./types";
 
 /**
  * Выверенные справочные данные приложения: Сети, их узлы и состав

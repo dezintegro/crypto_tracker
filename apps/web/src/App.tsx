@@ -1,10 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { buildSnapshot, createPriceCache } from "./domain/buildSnapshot";
-import { byAddress, byAsset, bySource, bySourceKind, byStability } from "./domain/slices";
-import type { AddressRow, StabilitySlice } from "./domain/slices";
-import type { Snapshot } from "./domain/types";
-import { applyWatchlist, relabel } from "./domain/watchlist";
-import type { Watchlist } from "./domain/watchlist";
+import { buildSnapshot, createPriceCache } from "@crypto-tracker/domain/buildSnapshot";
+import { byAddress, byAsset, bySource, bySourceKind, byStability } from "@crypto-tracker/domain/slices";
+import type { AddressRow, StabilitySlice } from "@crypto-tracker/domain/slices";
+import type { Snapshot } from "@crypto-tracker/domain/types";
+import { applyWatchlist, relabel } from "@crypto-tracker/domain/watchlist";
+import type { Watchlist } from "@crypto-tracker/domain/watchlist";
 import { config, isUsingExampleConfig, referenceOverrides } from "./config";
 import { AddressesPage } from "./AddressesPage";
 import { loadPreviousWatchlist, loadWatchlist, saveWatchlist } from "./watchlistStore";

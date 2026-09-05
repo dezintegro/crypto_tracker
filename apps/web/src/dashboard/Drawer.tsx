@@ -1,6 +1,6 @@
 import { useEffect } from "react";
 import type { ReactNode } from "react";
-import type { AddressRow, AssetRow, Slice, SourceRow } from "../domain/slices";
+import type { AddressRow, AssetRow, Slice, SourceRow } from "@crypto-tracker/domain/slices";
 import { formatShare, formatUsd } from "../format";
 import { foldTail } from "./fold";
 import { seriesColor } from "./palette";

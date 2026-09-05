@@ -1,4 +1,4 @@
-import type { PersonalConfig } from "./assets";
+import type { PersonalConfig } from "@crypto-tracker/domain/assets";
 
 /**
  * Пример личной конфигурации. Скопируйте в config.local.ts, если хотите

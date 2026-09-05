@@ -1,6 +1,6 @@
-import { decodeWatchlist, encodeWatchlist, watchlistFromConfig } from "./domain/watchlist";
-import type { Watchlist } from "./domain/watchlist";
-import type { Config } from "./domain/types";
+import { decodeWatchlist, encodeWatchlist, watchlistFromConfig } from "@crypto-tracker/domain/watchlist";
+import type { Watchlist } from "@crypto-tracker/domain/watchlist";
+import type { Config } from "@crypto-tracker/domain/types";
 
 /**
  * Единственное место, знающее про localStorage, — как transport.ts знает

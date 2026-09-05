@@ -1,12 +1,12 @@
-import type { Config } from "./domain/types";
-import { withReference } from "./assets";
+import type { Config } from "@crypto-tracker/domain/types";
+import { withReference } from "@crypto-tracker/domain/assets";
 import { config as exampleConfig } from "./config.example";
 
 /**
  * Личная конфигурация не хранится в репозитории, поэтому её отсутствие —
  * нормальное состояние свежего клона: приложение поднимается на примере.
  */
-const localModules = import.meta.glob<{ config: import("./assets").PersonalConfig }>(
+const localModules = import.meta.glob<{ config: import("@crypto-tracker/domain/assets").PersonalConfig }>(
   "./config.local.ts",
   { eager: true },
 );

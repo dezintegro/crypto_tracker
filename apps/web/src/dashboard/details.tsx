@@ -1,6 +1,6 @@
 import { Fragment } from "react";
-import type { AssetPlace, AssetRow, SourceRow } from "../domain/slices";
-import { toDecimalNumber } from "../domain/decimal";
+import type { AssetPlace, AssetRow, SourceRow } from "@crypto-tracker/domain/slices";
+import { toDecimalNumber } from "@crypto-tracker/domain/decimal";
 import { formatAmount, formatUsd } from "../format";
 
 /**

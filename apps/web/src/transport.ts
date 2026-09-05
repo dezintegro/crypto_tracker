@@ -1,5 +1,5 @@
-import { HttpError } from "./domain/httpError";
-import type { Transport } from "./domain/types";
+import { HttpError } from "@crypto-tracker/domain/httpError";
+import type { Transport } from "@crypto-tracker/domain/types";
 
 /**
  * Ключ CoinGecko поднимает лимит с общего по IP до 30 запросов в минуту.
