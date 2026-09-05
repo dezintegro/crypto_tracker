@@ -104,6 +104,31 @@ function yielding(
 }
 
 /**
+ * Обычный волатильный токен: не доллар, не обёртка нативной монеты, а
+ * самостоятельный Актив со своей котировкой. Базового актива у него нет:
+ * ни в одной другой Сети и ни в одном другом виде он у владельца не встречается.
+ *
+ * Знаки и symbol проверены живыми вызовами decimals() и symbol() на самом
+ * контракте, идентификатор цены — сверкой /coins/{platform}/contract/{адрес}.
+ */
+function volatile(
+  platform: string,
+  contract: string,
+  symbol: string,
+  decimals: number,
+  coin: string,
+): TokenAsset {
+  return {
+    key: `${platform}:${contract.toLowerCase()}`,
+    symbol,
+    decimals,
+    stable: false,
+    price: { kind: "coin", id: coin },
+    contract,
+  };
+}
+
+/**
  * USDe — синтетический доллар Ethena. Один и тот же Актив на всех Сетях,
  * поэтому идентификатор цены у него ОДИН — ethena-usde, — в отличие от USDT
  * и USDC, у которых на каждой Сети своя мостовая эмиссия со своей котировкой.
@@ -148,6 +173,10 @@ const ethereum: NetworkConfig = {
     usd("ethereum", "0x4c9EDD5852cd905f086C759E8383e09bff1E68B3", "USDe", 18, "ethena-usde", "USDe"),
     yielding("ethereum", "0x9D39A5DE30e57443BfF2A8307A4256c8797A3497", "sUSDe", 18, "ethena-staked-usde"),
     wrapped("ethereum", "0xC02aaA39b223FE8D0A0e5C4F27eAD9083C756Cc2", "WETH", "weth", "ETH"),
+    // Vision (VSN): на чейне symbol "VSN", name "Vision", восемнадцать знаков.
+    // CoinGecko знает его и на Arbitrum, но там у владельца его нет, а Актив
+    // «на всякий случай» не объявляется.
+    volatile("ethereum", "0x699ccf919c1dfdfa4c374292f42cadc9899bf753", "VSN", 18, "vision-3"),
   ],
 };
 
@@ -268,6 +297,66 @@ const optimism: NetworkConfig = {
     usd("optimistic-ethereum", USDE, "USDe", 18, "ethena-usde", "USDe"),
     yielding("optimistic-ethereum", SUSDE, "sUSDe", 18, "ethena-staked-usde"),
     wrapped("optimistic-ethereum", "0x4200000000000000000000000000000000000006", "WETH", "l2-standard-bridged-weth-optimism", "ETH"),
+  ],
+};
+
+/**
+ * Abstract — L2 на ZK-стеке, chainId 2741. Узел — официальный публичный:
+ * у publicnode этой Сети нет. Multicall3 живёт по каноническому адресу,
+ * проверено eth_getCode и живым getEthBalance.
+ *
+ * USDe и sUSDe здесь НЕ объявлены: eth_getCode по общим адресам возвращает
+ * пустоту, контрактов в этой Сети не существует — как и на Polygon.
+ * Нативного USDC на Abstract тоже нет, только мостовой USDC.e от Stargate.
+ */
+const abstract: NetworkConfig = {
+  id: "abstract",
+  title: "Abstract",
+  rpcUrl: "https://api.mainnet.abs.xyz",
+  nativeAsset: {
+    key: "coin:ethereum",
+    symbol: "ETH",
+    decimals: 18,
+    stable: false,
+    base: "ETH",
+    price: { kind: "coin", id: "ethereum" },
+  },
+  tokens: [
+    usd("abstract", "0x0709F39376dEEe2A2dfC94A58EdEb2Eb9DF012bD", "USDT", 6, "abstract-bridged-usdt-abstract", "USDT"),
+    usd("abstract", "0x84A71ccD554Cc1b02749b35d22F684CC8ec987e1", "USDC.e", 6, "stargate-bridged-usdc", "USDC"),
+    wrapped("abstract", "0x3439153EB7AF838Ad19d56E1571FBD09333C2809", "WETH", "l2-standard-bridged-weth-abstract", "ETH"),
+  ],
+};
+
+/**
+ * HyperEVM — EVM-Сеть Hyperliquid, chainId 999. Это ДРУГОЙ Источник, чем
+ * перп-декс Hyperliquid: там спот и обеспечение на самой площадке, здесь —
+ * обычные EVM-остатки по Адресу. Нативная монета — HYPE, обёртка — WHYPE.
+ * Узел — официальный публичный, у publicnode этой Сети нет. Multicall3 живёт
+ * по каноническому адресу, проверено eth_getCode и живым getEthBalance.
+ *
+ * USDT здесь — USD₮0 по адресу с symbol «USD₮0» на чейне, тот же Актив
+ * usdt0, что и на Arbitrum и Polygon. USDe и sUSDe — по общим адресам Ethena,
+ * оба контракта на чейне есть и разрешены CoinGecko.
+ */
+const hyperevm: NetworkConfig = {
+  id: "hyperevm",
+  title: "HyperEVM",
+  rpcUrl: "https://rpc.hyperliquid.xyz/evm",
+  nativeAsset: {
+    key: "coin:hyperliquid",
+    symbol: "HYPE",
+    decimals: 18,
+    stable: false,
+    base: "HYPE",
+    price: { kind: "coin", id: "hyperliquid" },
+  },
+  tokens: [
+    usd("hyperevm", "0xB8CE59FC3717ada4C02eaDF9682A9e934F625ebb", "USDT", 6, "usdt0", "USDT"),
+    usd("hyperevm", "0xb88339CB7199b77E23DB6E890353E22632Ba630f", "USDC", 6, "usd-coin", "USDC"),
+    usd("hyperevm", USDE, "USDe", 18, "ethena-usde", "USDe"),
+    yielding("hyperevm", SUSDE, "sUSDe", 18, "ethena-staked-usde"),
+    wrapped("hyperevm", "0x5555555555555555555555555555555555555555", "WHYPE", "wrapped-hype", "HYPE"),
   ],
 };
 
@@ -446,6 +535,28 @@ export const tonTokens: TokenAsset[] = [
     price: { kind: "coin", id: "ethena-usde" },
     contract: "EQAIb6KmdfdDR7CN1GBqVJuP25iCnLKCvBlJ07Evuu2dzP5f",
   },
+  {
+    // xRocket (XROCK): девять знаков по jetton_content.decimals мастера,
+    // идентификатор разрешён /coins/the-open-network/contract/{мастер}.
+    key: "ton:0:157c463688a4a91245218052c5580807792cf6347d9757e32f0ee88a179a6549",
+    symbol: "XROCK",
+    decimals: 9,
+    stable: false,
+    price: { kind: "coin", id: "xrocket" },
+    contract: "EQAVfEY2iKSpEkUhgFLFWAgHeSz2NH2XV-MvDuiKF5plSbsU",
+  },
+  {
+    // Storm Trade (STORM): девять знаков по jetton_content.decimals мастера,
+    // идентификатор разрешён /coins/the-open-network/contract/{мастер}.
+    // Метаданные у мастера внешние, symbol toncenter по нему не отдаёт, —
+    // подпись и знаки сверены по jetton-кошельку и CoinGecko.
+    key: "ton:0:6ca2c99c66b0fa1478a303ba9618bc39c28fda1fc50de37e618bddf98c9fd24c",
+    symbol: "STORM",
+    decimals: 9,
+    stable: false,
+    price: { kind: "coin", id: "storm-trade" },
+    contract: "EQBsosmcZrD6FHijA7qWGLw5wo_aH8UN435hi935jJ_STORM",
+  },
 ];
 
 
@@ -453,7 +564,7 @@ export const tonTokens: TokenAsset[] = [
  * Сети, опрашиваемые по умолчанию. Выключить лишнюю можно флагом enabled
  * в личной конфигурации — переписывать ради этого весь список не нужно.
  */
-export const networks: NetworkConfig[] = [ethereum, arbitrum, base, bsc, polygon, optimism];
+export const networks: NetworkConfig[] = [ethereum, arbitrum, base, bsc, polygon, optimism, abstract, hyperevm];
 
 /**
  * Активы перп-дексов приходят списком, которого мы не знаем заранее, поэтому

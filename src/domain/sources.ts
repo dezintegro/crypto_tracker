@@ -20,7 +20,7 @@ import type {
 } from "./types";
 import { isTransportError } from "./types";
 
-/** Канонический адрес Multicall3 — подтверждён во всех шести Сетях. */
+/** Канонический адрес Multicall3 — подтверждён eth_getCode во всех восьми Сетях списка. */
 const MULTICALL3 = "0xcA11bde05977b3631167028862bE2a173976CA11";
 
 const erc20Abi = parseAbi(["function balanceOf(address owner) view returns (uint256)"]);

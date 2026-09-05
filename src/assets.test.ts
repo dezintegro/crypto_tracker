@@ -57,10 +57,12 @@ describe("состав отслеживаемых Активов", () => {
   });
 
   it("несёт USDT и USDC в каждой EVM-Сети", () => {
+    // По Базовому активу, а не по symbol: на Abstract нативного USDC нет,
+    // только мостовой USDC.e, — и это те же доллары владельца.
     for (const network of networks) {
-      const symbols = network.tokens.map((token) => token.symbol);
-      expect(symbols).toContain("USDT");
-      expect(symbols).toContain("USDC");
+      const bases = network.tokens.map((token) => token.base);
+      expect(bases).toContain("USDT");
+      expect(bases).toContain("USDC");
     }
   });
 });
@@ -70,16 +72,17 @@ describe("USDe", () => {
     tokens.filter((token) => token.symbol === "USDe");
 
   it("объявлен в тех Сетях, где он проверен живым вызовом", () => {
-    for (const id of ["ethereum", "arbitrum", "base", "bsc", "optimism"]) {
+    for (const id of ["ethereum", "arbitrum", "base", "bsc", "optimism", "hyperevm"]) {
       expect(usde(tokensOf(id))).toHaveLength(1);
     }
   });
 
-  it("НЕ объявлен на Polygon: контракта там не существует", () => {
-    // eth_call к адресу, по которому USDe живёт на пяти других Сетях,
-    // возвращает на Polygon пустой результат. Объявленный «на всякий случай»
-    // Актив читал бы пустоту и показывал ноль там, где Актива нет вовсе.
+  it("НЕ объявлен на Polygon и Abstract: контракта там не существует", () => {
+    // eth_call к адресу, по которому USDe живёт на других Сетях, возвращает
+    // здесь пустой результат. Объявленный «на всякий случай» Актив читал бы
+    // пустоту и показывал ноль там, где Актива нет вовсе.
     expect(usde(tokensOf("polygon"))).toEqual([]);
+    expect(usde(tokensOf("abstract"))).toEqual([]);
   });
 
   it("объявлен в Solana и TON", () => {
@@ -117,11 +120,12 @@ describe("sUSDe", () => {
   const susde = (tokens: TokenAsset[]): TokenAsset[] =>
     tokens.filter((token) => token.symbol === "sUSDe");
 
-  it("объявлен там, где проверен, и не объявлен на Polygon", () => {
-    for (const id of ["ethereum", "arbitrum", "base", "bsc", "optimism"]) {
+  it("объявлен там, где проверен, и не объявлен на Polygon и Abstract", () => {
+    for (const id of ["ethereum", "arbitrum", "base", "bsc", "optimism", "hyperevm"]) {
       expect(susde(tokensOf(id))).toHaveLength(1);
     }
     expect(susde(tokensOf("polygon"))).toEqual([]);
+    expect(susde(tokensOf("abstract"))).toEqual([]);
     expect(susde(solanaTokens)).toHaveLength(1);
     expect(susde(tonTokens)).toHaveLength(1);
   });
@@ -166,6 +170,8 @@ describe("обёрнутые нативные монеты", () => {
     expect(wrappedOf("optimism").map((token) => token.symbol)).toEqual(["WETH"]);
     expect(wrappedOf("polygon").map((token) => token.symbol)).toEqual(["WPOL", "WETH"]);
     expect(wrappedOf("bsc").map((token) => token.symbol)).toEqual(["WBNB", "WETH"]);
+    expect(wrappedOf("abstract").map((token) => token.symbol)).toEqual(["WETH"]);
+    expect(wrappedOf("hyperevm").map((token) => token.symbol)).toEqual(["WHYPE"]);
   });
 
   it("объявлен WSOL в Solana", () => {

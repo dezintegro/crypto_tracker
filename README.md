@@ -124,12 +124,13 @@ solanaAddresses: [{ address: "…", wallet: "основной" }],
 
 | Вид Источника | Источники |
 | --- | --- |
-| Он-чейн | Ethereum, Arbitrum One, Base, BNB Smart Chain, Polygon, Optimism, Solana, Tron, TON, Bitcoin |
+| Он-чейн | Ethereum, Arbitrum One, Base, BNB Smart Chain, Polygon, Optimism, Abstract, HyperEVM, Solana, Tron, TON, Bitcoin |
 | Перп-декс | Hyperliquid, Lighter — спот и обеспечение, без открытых позиций |
 | Биржа | Bybit — ручным вводом, до появления бэкенда |
 
-Активы: нативная монета каждой Сети, её обёртка (WETH, WPOL, WBNB, WSOL),
-USDT, USDC, USDe и sUSDe — везде, где они проверены живым вызовом. Плюс любые
+Активы: нативная монета каждой Сети, её обёртка (WETH, WPOL, WBNB, WHYPE,
+WSOL), USDT, USDC, USDe и sUSDe — везде, где они проверены живым вызовом;
+из волатильных токенов — VSN на Ethereum, XROCK и STORM на TON. Плюс любые
 добавленные по адресу контракта. Как устроен список — разделом выше.
 
 ## Разрезы
