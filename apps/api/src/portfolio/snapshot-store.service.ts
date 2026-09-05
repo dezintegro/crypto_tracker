@@ -1,7 +1,7 @@
 import { Injectable } from "@nestjs/common";
 import { withReference } from "@crypto-tracker/domain/assets";
 import { toMinorUnitsFromText } from "@crypto-tracker/domain/decimal";
-import { listSources } from "@crypto-tracker/domain/sources";
+import { sourceTitles } from "@crypto-tracker/domain/sources";
 import type { Asset, Holding, Snapshot } from "@crypto-tracker/domain/types";
 import { PrismaService } from "../prisma/prisma.service";
 import { WatchlistService } from "../watchlist/watchlist.service";
@@ -17,7 +17,7 @@ import { PortfolioConfigService } from "./portfolio-config.service";
  * сравнимы между собой напрямую. Разные масштабы в одной истории означали бы,
  * что два одинаковых количества выглядят разными числами.
  */
-const RESTORED_DECIMALS = 18;
+export const RESTORED_DECIMALS = 18;
 
 /** Снимок в истории без его содержимого: всё, что нужно выбору Базы. */
 export type SnapshotPointer = { id: string; at: Date };
@@ -108,7 +108,7 @@ export class SnapshotStoreService {
          */
         amount: { toFixed(): string };
       }>;
-      prices: Array<{ assetKey: string; priceUsd: { toString(): string } }>;
+      prices: Array<{ assetKey: string; priceUsd: { toString(): string }; origin: string }>;
     },
   ): Promise<Snapshot> {
     // Ярлык Кошелька и название Источника подставляются при чтении, а не
@@ -118,6 +118,12 @@ export class SnapshotStoreService {
     const titles = await this.sourceTitles(userId);
     const known = referenceAssets();
     const prices = new Map(row.prices.map((price) => [price.assetKey, Number(price.priceUsd)]));
+    // Кто дал цену — хранится, поэтому и восстанавливается: без этого список
+    // ADR-0012 приезжал бы на фронт всегда пустым, а `origin` был бы колонкой,
+    // в которую только пишут.
+    const venuePriced = new Set(
+      row.prices.filter((price) => price.origin === "venue").map((price) => price.assetKey),
+    );
 
     const holdings: Holding[] = row.holdings.map((holding) => {
       const asset = restoreAsset(known, holding.assetKey, holding.symbol);
@@ -158,7 +164,13 @@ export class SnapshotStoreService {
             .map((holding) => holding.symbol),
         ),
       ],
-      venuePricedAssets: [],
+      venuePricedAssets: [
+        ...new Set(
+          row.holdings
+            .filter((holding) => venuePriced.has(holding.assetKey))
+            .map((holding) => holding.symbol),
+        ),
+      ],
       priceFailures: [],
     };
   }
@@ -166,11 +178,15 @@ export class SnapshotStoreService {
   /**
    * Названия Источников по сегодняшней конфигурации. Как и ярлык Кошелька,
    * подпись не хранится: Источник остался тем же Источником, и его
-   * переименование применяется ко всей истории.
+   * переименование применяется ко всей истории. Берутся у домена целиком,
+   * включая выключенные Источники: Холдинг в истории от того, что Источник
+   * сегодня выключен, подписи не теряет.
    */
   private async sourceTitles(userId: string): Promise<Map<string, string>> {
-    const config = await this.config.forUser(userId);
-    return new Map(listSources(config).map((source) => [source.id, source.title]));
+    // Без ключей площадок: подпись Источника секрета не требует, а доставать
+    // его на каждое открытие истории значило бы ронять её всю при смене
+    // ключа шифрования.
+    return sourceTitles(await this.config.withoutCredentials(userId));
   }
 
   private async walletLabels(userId: string): Promise<Map<string, string>> {

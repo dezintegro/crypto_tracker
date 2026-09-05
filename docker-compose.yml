@@ -28,12 +28,18 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-crypto}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-crypto_tracker}
       API_TOKEN: ${API_TOKEN:?нужен токен доступа к API}
       CREDENTIALS_ENCRYPTION_KEY: ${CREDENTIALS_ENCRYPTION_KEY:?нужен ключ шифрования учётных данных}
-      COINGECKO_API_KEY: ${COINGECKO_API_KEY:-}
-      TONCENTER_API_KEY: ${TONCENTER_API_KEY:-}
-      # Кому браузер разрешит обращаться к API, через запятую. Пусто —
-      # из браузера не ходят вовсе.
-      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-}
       PORT: 3001
+    # Всё остальное доезжает из `.env` как есть: ключи источников,
+    # ALLOWED_ORIGINS, сроки съёмки и свои узлы. Перечислять их здесь поимённо
+    # нельзя — `RPC_URL_<ID СЕТИ>` заводится правкой справочника Активов,
+    # а не этого файла, — и именно поэтому список выше короткий: в нём только
+    # то, что собирается из частей или обязано быть задано.
+    #
+    # Список наперёд был бы хуже молчаливо: заданный в `.env` узел просто
+    # не доехал бы, и увидеть это можно было бы только по лимитам публичного.
+    env_file:
+      - path: .env
+        required: false
     depends_on:
       postgres:
         condition: service_healthy

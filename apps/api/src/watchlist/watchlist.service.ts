@@ -154,15 +154,22 @@ export class WatchlistService {
       const rows = await tx.watchedAddress.findMany({ where: { userId } });
       const known = new Map(rows.map((row) => [key(family(row.family), row.address), row]));
 
+      // Новые записи заводятся одной поездкой, а обновляются только те,
+      // что и правда изменились. Транзакция здесь интерактивная, а её срок
+      // ограничен: поездка на каждую из сотни Адресов упиралась бы в него
+      // на неспешной базе, и владелец увидел бы отказ вместо импорта.
+      // Повторный импорт того же Списка при этом не делает ни одной записи.
+      const added: Array<{ userId: string; family: string } & Written> = [];
       for (const entry of prepared) {
         const row = known.get(key(entry.family, entry.address));
         const data = written(entry);
         if (row === undefined) {
-          await tx.watchedAddress.create({ data: { userId, family: entry.family, ...data } });
-        } else {
+          added.push({ userId, family: entry.family, ...data });
+        } else if (differs(row, data)) {
           await tx.watchedAddress.update({ where: { id: row.id }, data });
         }
       }
+      if (added.length > 0) await tx.watchedAddress.createMany({ data: added });
 
       const gone = rows.filter(
         (row) => row.deletedAt === null && !seen.has(key(family(row.family), row.address)),
@@ -218,13 +225,25 @@ function prepare(input: AddInput): Prepared {
  * запись такой, какой владелец вписал её сейчас: тождественность у неё та же,
  * а глазами он ищет ту форму, которую скопировал.
  */
-function written(entry: Prepared): {
-  address: string;
-  wallet: string | null;
-  perp: boolean;
-  deletedAt: null;
-} {
+/** Поля записи, которые задаёт Список: всё остальное принадлежит базе. */
+type Written = { address: string; wallet: string | null; perp: boolean; deletedAt: null };
+
+function written(entry: Prepared): Written {
   return { address: entry.address, wallet: entry.wallet, perp: entry.perp, deletedAt: null };
+}
+
+/**
+ * Отличается ли сохранённая запись от той, что пришла в импорте. Адрес
+ * сравнивается тоже: тождественность Адреса не зависит от регистра, а вот
+ * записать его владелец мог иначе, и переписать написание надо.
+ */
+function differs(row: WatchedAddress, data: Written): boolean {
+  return (
+    row.address !== data.address ||
+    row.wallet !== data.wallet ||
+    row.perp !== data.perp ||
+    row.deletedAt !== null
+  );
 }
 
 /**

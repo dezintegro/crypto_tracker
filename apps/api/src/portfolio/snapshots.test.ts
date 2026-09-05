@@ -281,6 +281,65 @@ describe("эндпоинты Снимка", () => {
     expect(body.diff.kind).toBe("no-baseline");
   });
 
+  it("Снимок не может быть Базой самому себе", async () => {
+    const only = await snap();
+    if (only.outcome !== "stored") throw new Error("Снимок не попал в историю");
+
+    // Полный Дифф из нулей означал бы «ничего не изменилось» вместо
+    // «сравнить не с чем».
+    const response = await diffOf(only.snapshotId, `?baseline=${only.snapshotId}`);
+    expect(response.status).toBe(400);
+  });
+
+  it("Активы, оценённые площадкой, переживают запись и чтение", async () => {
+    // Монета вне справочника оценивается котировкой биржи (ADR-0012), и список
+    // таких Активов обязан доехать до фронта — иначе сумма держится на слове
+    // площадки молча. Кто дал цену, хранится колонкой `origin`.
+    answers = {
+      "/v5/user/query-api": READ_ONLY_KEY,
+      "/v5/account/wallet-balance": NO_POSITIONS,
+      // SERAPH в справочнике Активов нет: цену ему даёт только биржа.
+      "/v5/asset/asset-overview": overview([{ coin: "SERAPH", equity: "10" }]),
+      "/v5/market/tickers": ok({ list: [{ symbol: "SERAPHUSDT", lastPrice: "2" }] }),
+      "api.coingecko.com": {},
+    };
+    const fresh = await snap();
+    if (fresh.outcome !== "stored") throw new Error("Снимок не попал в историю");
+    // Проверять пустой список против пустого смысла бы не имело.
+    expect(fresh.snapshot.venuePricedAssets).toEqual(["SERAPH"]);
+
+    // Свежесобранный и восстановленный из базы обязаны говорить одно и то же.
+    const back = (await latest()).body as LatestResponse;
+    expect(back.outcome).toBe("snapshot");
+    if (back.outcome !== "snapshot") return;
+    expect(back.snapshot.venuePricedAssets).toEqual(["SERAPH"]);
+  });
+
+  it("пустая переменная срока не отменяет съёмку молча", async () => {
+    // `SNAPSHOT_DEADLINE_MS=` в .env даёт не «нет значения», а пустую строку,
+    // и Number("") равен нулю: нулевой дедлайн отменял бы каждый запрос
+    // на следующем такте, а причина этого ниоткуда не видна.
+    process.env["SNAPSHOT_DEADLINE_MS"] = "";
+    try {
+      const result = await snap();
+      expect(result.outcome).toBe("stored");
+    } finally {
+      delete process.env["SNAPSHOT_DEADLINE_MS"];
+    }
+  });
+
+  it("две одновременные съёмки дают одну Попытку, а не две", async () => {
+    const [first, second] = await Promise.all([snap(), snap()]);
+
+    // Обе видят одинаково несвежую историю; вторая присоединяется к первой,
+    // а не уходит вторым обходом дюжины узлов.
+    expect(first.outcome).toBe("stored");
+    expect(second.outcome).toBe("stored");
+    if (first.outcome !== "stored" || second.outcome !== "stored") return;
+    expect(second.attemptId).toBe(first.attemptId);
+    expect(await prisma.snapshot.count()).toBe(1);
+  });
+
   it("непонятый горизонт отвергается, а не подменяется умолчанием", async () => {
     const response = await take("?horizonMs=неделя");
     expect(response.status).toBe(400);

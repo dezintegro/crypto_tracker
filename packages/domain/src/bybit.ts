@@ -228,6 +228,11 @@ function readEquity(row: CoinRow, where: string): { coin: string; equity: string
     );
   }
 
+  // Ноль проверяется ПЕРВЫМ, и знак у него значения не имеет: «-0» приезжает
+  // обычным артефактом округления, и объявить его заёмом значило бы забраковать
+  // Снимок целиком из-за пустой строки счёта.
+  if (isZeroText(equity)) return undefined;
+
   // Отрицательное количество означает заём: Портфель посчитан неверно,
   // и правильный ответ — сказать об этом, а не пропустить строку молча.
   if (equity.trim().startsWith("-")) {
@@ -237,7 +242,6 @@ function readEquity(row: CoinRow, where: string): { coin: string; equity: string
     );
   }
 
-  if (isZeroText(equity)) return undefined;
   return { coin, equity };
 }
 
@@ -358,12 +362,22 @@ async function assertNoOpenPositions(
   }
 }
 
+/**
+ * Растяжка не сработала бы молча, поэтому проверка обязана падать в сторону
+ * отказа, а не пропуска. Поля нет вовсе — проверять нечего: у счёта его может
+ * не быть. Но значение, которое есть и которое непонятно, — это не ноль:
+ * пропустив его, Снимок оказался бы завышен на нереализованный PnL при
+ * ЧИСТОЙ Полноте, то есть соврал бы, ничем этого не выдав.
+ */
 function assertZero(row: unknown, field: string, coin: string, what: string): void {
   const value = (row as Record<string, unknown>)[field];
-  if (typeof value !== "string" || isZeroText(value)) return;
+  if (value === undefined || value === null) return;
+  if (typeof value === "string" && isZeroText(value)) return;
+  // Число Bybit присылать не обязан, но если пришлёт — ноль остаётся нулём.
+  if (typeof value === "number" && value === 0) return;
   throw new Error(
-    `На Bybit по ${coin} ${what} (${field}=${value}): система не умеет вычесть это ` +
-      `из остатка, и Снимок с таким счётом был бы завышен`,
+    `На Bybit по ${coin} ${what} (${field}=${JSON.stringify(value)}): система не умеет ` +
+      `вычесть это из остатка, и Снимок с таким счётом был бы завышен`,
   );
 }
 

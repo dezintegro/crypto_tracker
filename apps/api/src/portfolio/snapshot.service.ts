@@ -6,10 +6,14 @@ import { PrismaService } from "../prisma/prisma.service";
 import { NETWORK_TRANSPORT } from "../http/network.transport";
 import { withApiKeys } from "../http/keyed.transport";
 import { PortfolioConfigService } from "./portfolio-config.service";
-import { SnapshotStoreService } from "./snapshot-store.service";
+import { RESTORED_DECIMALS, SnapshotStoreService } from "./snapshot-store.service";
 
 /** Что именно не вышло в Попытке. Диагностика, а не история Портфеля. */
-export type AttemptFailure = { kind: "source" | "price"; subject: string; reason: string };
+export type AttemptFailure = {
+  kind: "source" | "price" | "asset";
+  subject: string;
+  reason: string;
+};
 
 /**
  * Исход Попытки. Снимок отдаётся ВСЕГДА, даже когда он неполон: свежий
@@ -69,6 +73,13 @@ export class SnapshotService {
   ) {}
 
   /**
+   * Съёмки, идущие прямо сейчас, по владельцу. В памяти процесса, а не в базе:
+   * это защита от двойного клика, а не распределённая блокировка. Воркер,
+   * когда появится, будет ходить сюда же — и в одном процессе с API.
+   */
+  private readonly running = new Map<string, Promise<AttemptResult>>();
+
+  /**
    * Снять Снимок, если последний уже несвежий. Порог живёт здесь, а не
    * в контроллере: периодический опрос обязан вести себя так же, а два
    * места с одним правилом рано или поздно разойдутся.
@@ -82,7 +93,17 @@ export class SnapshotService {
     if (latestAt !== undefined && Date.now() - latestAt.getTime() < freshnessMs) {
       return { kind: "reused", takenAt: latestAt };
     }
-    return { kind: "attempt", attempt: await this.take(userId) };
+
+    // Порог свежести разводит запросы во ВРЕМЕНИ, но два одновременных
+    // открытия страницы он не разводит: оба видят одинаково несвежую историю
+    // и оба уходят обходить дюжину узлов. Второй присоединяется к первому,
+    // а не заводит вторую Попытку с теми же числами.
+    const running = this.running.get(userId);
+    if (running !== undefined) return { kind: "attempt", attempt: await running };
+
+    const attempt = this.take(userId).finally(() => this.running.delete(userId));
+    this.running.set(userId, attempt);
+    return { kind: "attempt", attempt: await attempt };
   }
 
   async take(userId: string): Promise<AttemptResult> {
@@ -92,7 +113,7 @@ export class SnapshotService {
     try {
       const config = await this.config.forUser(userId);
       snapshot = await buildSnapshot(config, withApiKeys(this.transport), {
-        deadlineMs: Number(process.env["SNAPSHOT_DEADLINE_MS"] ?? DEFAULT_DEADLINE_MS),
+        deadlineMs: readMs("SNAPSHOT_DEADLINE_MS", DEFAULT_DEADLINE_MS, 1),
       });
     } catch (cause) {
       // Попытка, упавшая целиком, тоже остаётся в журнале: иначе дыра
@@ -213,7 +234,32 @@ function judge(snapshot: Snapshot): AttemptFailure[] {
   for (const failure of snapshot.priceFailures) {
     failures.push({ kind: "price", subject: failure.what, reason: failure.reason });
   }
+
+  // Актив, чей масштаб не влезает в общий масштаб истории, записался бы
+  // без ошибки и сломал бы ЧТЕНИЕ — навсегда и без пути к восстановлению:
+  // масштаб приходит от площадки, и объявить она может что угодно. Пусть
+  // лучше такая сборка честно забракуется, как и всякая другая непригодная.
+  for (const key of oversizedAssets(snapshot)) {
+    failures.push({
+      kind: "asset",
+      subject: key,
+      reason:
+        `масштаб Актива больше общего масштаба истории (${RESTORED_DECIMALS} знаков): ` +
+        `записанное количество нельзя было бы прочитать обратно`,
+    });
+  }
   return failures;
+}
+
+/** Активы, чей масштаб не переживёт запись и чтение. Ключи, а не символы: чинить по ключу. */
+function oversizedAssets(snapshot: Snapshot): string[] {
+  return [
+    ...new Set(
+      snapshot.holdings
+        .filter((holding) => holding.asset.decimals > RESTORED_DECIMALS)
+        .map((holding) => holding.asset.key),
+    ),
+  ];
 }
 
 function summarize(failures: AttemptFailure[]): string {
@@ -241,11 +287,24 @@ function priceOrigin(ref: PriceRef): string {
 }
 
 /**
- * Порог свежести из окружения. Читается на каждый вызов, а не на старте:
- * в отличие от ключа шифрования, неверное значение здесь ничего не ломает,
- * а возможность подвинуть порог не перезапуская сервер полезна.
+ * Срок из окружения. Читается на каждый вызов, а не на старте: в отличие
+ * от ключа шифрования, неверное значение здесь ничего не ломает, а подвинуть
+ * порог не перезапуская сервер полезно.
+ *
+ * Непонятое значение откатывается к умолчанию, и пустая строка тоже:
+ * `SNAPSHOT_DEADLINE_MS=` в `.env` даёт не «нет значения», а `""`, и `Number("")`
+ * равен нулю. Нулевой дедлайн отменяет каждый запрос на следующем такте —
+ * все Источники становятся недоступны, ни один Снимок не сохраняется,
+ * и причина этого ниоткуда не видна.
  */
+function readMs(name: string, fallback: number, minimum: number): number {
+  const raw = process.env[name];
+  if (raw === undefined || raw.trim() === "") return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= minimum ? value : fallback;
+}
+
+/** Порог свежести. Ноль законен и означает «снимать всегда». */
 function readFreshnessMs(): number {
-  const raw = Number(process.env["SNAPSHOT_FRESHNESS_MS"]);
-  return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_FRESHNESS_MS;
+  return readMs("SNAPSHOT_FRESHNESS_MS", DEFAULT_FRESHNESS_MS, 0);
 }

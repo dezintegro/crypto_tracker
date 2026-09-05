@@ -261,7 +261,7 @@ async function bitcoinAmount(address: string, context: ReadContext): Promise<big
 function bitcoinSource(addresses: WatchedAddress[]): Source {
   return {
     id: "bitcoin",
-    title: "Bitcoin",
+    title: SOURCE_TITLES.bitcoin,
     kind: "onchain",
     read: async (context): Promise<Reading[]> => {
       const readings: Reading[] = [];
@@ -537,7 +537,7 @@ function tronSource(addresses: WatchedAddress[], tokens: TokenAsset[]): Source {
 
   return {
     id: "tron",
-    title: "Tron",
+    title: SOURCE_TITLES.tron,
     kind: "onchain",
     // Чтение с выдержкой в секунду между запросами при нескольких Адресах
     // длится десятки секунд. Внешний ретрай перечитывал бы его целиком
@@ -817,7 +817,7 @@ function solanaTokenAmount(
 function solanaSource(addresses: WatchedAddress[], tokens: SolanaTokenAsset[]): Source {
   return {
     id: "solana",
-    title: "Solana",
+    title: SOURCE_TITLES.solana,
     kind: "onchain",
     read: async (context): Promise<Reading[]> => {
       // Опечатка отсекается до запроса: на неразбираемый Адрес узел отвечает
@@ -1200,7 +1200,7 @@ const usdHolding: Asset = {
 function tonSource(addresses: WatchedAddress[], tokens: TokenAsset[]): Source {
   return {
     id: "ton",
-    title: "TON",
+    title: SOURCE_TITLES.ton,
     kind: "onchain",
     read: async (context): Promise<Reading[]> => {
       // Опечатка отсекается до запроса: на неразбираемый Адрес toncenter
@@ -1259,7 +1259,7 @@ function tonSource(addresses: WatchedAddress[], tokens: TokenAsset[]): Source {
 function bybitSource(holdingUsd: number): Source {
   return {
     id: "bybit",
-    title: "Bybit",
+    title: SOURCE_TITLES.bybit,
     kind: "exchange",
     // Адреса у биржи нет, поэтому у Reading остаётся незаполненным address.
     read: async (): Promise<Reading[]> => {
@@ -1535,7 +1535,7 @@ async function hyperliquidCollateral(
 function hyperliquidSource(addresses: WatchedAddress[], stableSymbols: string[]): Source {
   return {
     id: "hyperliquid",
-    title: "Hyperliquid",
+    title: SOURCE_TITLES.hyperliquid,
     kind: "perp-dex",
     read: async (context): Promise<Reading[]> => {
       const readings: Reading[] = [];
@@ -1785,7 +1785,7 @@ function lighterField(value: unknown, decimals: number, symbol: string): bigint 
 function lighterSource(addresses: WatchedAddress[], stableSymbols: string[]): Source {
   return {
     id: "lighter",
-    title: "Lighter",
+    title: SOURCE_TITLES.lighter,
     kind: "perp-dex",
     read: async (context): Promise<Reading[]> => {
       const readings: Reading[] = [];
@@ -1958,6 +1958,35 @@ function perpDexAddresses(config: Config): WatchedAddress[] {
  * запись в Полноте на Сеть, а не по одной на Адрес, и разрез по Источнику
  * не растёт в разы от того, что владелец завёл ещё один Кошелёк.
  */
+/**
+ * Названия Источников, не зависящих от конфигурации. Таблицей, а не литералами
+ * по месту: подпись Источника нужна и там, где сам Источник не собирается, —
+ * при чтении истории, — и расходиться эти два написания не должны.
+ *
+ * Сетей здесь нет: их названия живут в справочнике Активов вместе с узлами.
+ */
+export const SOURCE_TITLES = {
+  bitcoin: "Bitcoin",
+  tron: "Tron",
+  solana: "Solana",
+  ton: "TON",
+  bybit: "Bybit",
+  hyperliquid: "Hyperliquid",
+  lighter: "Lighter",
+} as const satisfies Record<string, string>;
+
+/**
+ * Названия ВСЕХ Источников, которые приложение знает, включая выключенные
+ * у этого владельца. Отличается от `listSources` тем, что ничего не требует:
+ * ни Адресов, ни ключей площадок. Чтение истории подписывает ими Холдинги
+ * и ради подписи не расшифровывает секрет биржи.
+ */
+export function sourceTitles(config: Config): Map<string, string> {
+  const titles = new Map<string, string>(Object.entries(SOURCE_TITLES));
+  for (const network of config.networks) titles.set(network.id, network.title);
+  return titles;
+}
+
 export function listSources(config: Config): Source[] {
   // Пустой список Адресов означает выключенное семейство: EVM-Сети не
   // спрашиваются вовсе и Полнота от этого не страдает. Один Адрес объявлен
@@ -2023,14 +2052,14 @@ export function listSources(config: Config): Source[] {
     sources.push(
       perpAddresses.length > 0
         ? hyperliquidSource(perpAddresses, config.stableSymbols ?? [])
-        : misconfiguredSource("hyperliquid", "Hyperliquid", "perp-dex", noPerpAddresses),
+        : misconfiguredSource("hyperliquid", SOURCE_TITLES.hyperliquid, "perp-dex", noPerpAddresses),
     );
   }
   if (config.perpDexes?.lighter === true) {
     sources.push(
       perpAddresses.length > 0
         ? lighterSource(perpAddresses, config.stableSymbols ?? [])
-        : misconfiguredSource("lighter", "Lighter", "perp-dex", noPerpAddresses),
+        : misconfiguredSource("lighter", SOURCE_TITLES.lighter, "perp-dex", noPerpAddresses),
     );
   }
 

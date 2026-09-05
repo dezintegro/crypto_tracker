@@ -1,4 +1,4 @@
-import { Injectable, NotFoundException } from "@nestjs/common";
+import { BadRequestException, Injectable, NotFoundException } from "@nestjs/common";
 import {
   baselineBorder,
   chooseBaseline,
@@ -67,7 +67,15 @@ export class HistoryService {
       throw new NotFoundException("Снимок не найден");
     }
 
-    const baselineId = explicitBaselineId ?? (await this.chosenBaselineId(userId, snapshotId, snapshot, horizonMs));
+    // Снимок сам себе Базой не бывает: сравнение с собой дало бы полный Дифф
+    // из нулей, то есть «ничего не изменилось» вместо «сравнить не с чем», —
+    // ровно ту подмену, ради которой заведён отдельный случай `no-baseline`.
+    if (explicitBaselineId === snapshotId) {
+      throw new BadRequestException("База не может быть тем же Снимком");
+    }
+
+    const baselineId =
+      explicitBaselineId ?? (await this.chosenBaselineId(userId, snapshotId, snapshot, horizonMs));
     if (baselineId === undefined) {
       return { snapshotId, snapshot, diff: diffSnapshots(snapshot, undefined) };
     }

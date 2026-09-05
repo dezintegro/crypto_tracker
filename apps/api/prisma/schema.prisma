@@ -108,7 +108,9 @@ model AttemptFailure {
   id        String  @id @default(uuid())
   attemptId String  @map("attempt_id")
   attempt   Attempt @relation(fields: [attemptId], references: [id], onDelete: Cascade)
-  /// "source" — не ответил Источник, "price" — отказал источник цен.
+  /// "source" — не ответил Источник, "price" — отказал источник цен,
+  /// "asset" — Актив непригоден к хранению (масштаб больше общего масштаба
+  /// истории: записанное количество нельзя было бы прочитать обратно).
   kind      String
   /// Идентификатор Источника либо ключ Актива.
   subject   String

@@ -321,6 +321,53 @@ describe("Источник Bybit", () => {
     ).rejects.toThrow(/заём/);
   });
 
+  it("минус ноль — артефакт округления, а не заём", async () => {
+    // «-0» бракует весь Снимок, если знак проверяется раньше нуля, — и биржа
+    // присылает его обычной пустой строкой счёта.
+    const snapshot = await read({
+      "/v5/account/wallet-balance": cleanWallet,
+      "/v5/asset/asset-overview": overview([
+        {
+          accountType: "FundingAccount",
+          coinDetail: [
+            { coin: "BTC", equity: "-0.00000000" },
+            { coin: "USDT", equity: "7" },
+          ],
+        },
+      ]),
+    });
+
+    // Нулевая строка Холдингом не становится, а соседняя доезжает как обычно.
+    expect(snapshot.map((holding) => holding.asset.symbol)).toEqual(["USDT"]);
+  });
+
+  it("непонятое значение сторожевой проверки не сходит за ноль", async () => {
+    // Проверка обязана падать в сторону отказа: пропущенный PnL завысил бы
+    // Снимок при ЧИСТОЙ Полноте, то есть соврал бы, ничем этого не выдав.
+    await expect(
+      read({
+        "/v5/account/wallet-balance": ok({
+          list: [{ accountType: "UNIFIED", coin: [{ coin: "BTC", unrealisedPnl: 12.5 }] }],
+        }),
+        "/v5/asset/asset-overview": overview([]),
+      }),
+    ).rejects.toThrow(/нереализованным PnL/);
+  });
+
+  it("отсутствующее поле сторожевой проверки Снимок не бракует", async () => {
+    // Поля может не быть у счёта вовсе — проверять тогда нечего.
+    const snapshot = await read({
+      "/v5/account/wallet-balance": ok({
+        list: [{ accountType: "UNIFIED", coin: [{ coin: "USDT" }] }],
+      }),
+      "/v5/asset/asset-overview": overview([
+        { accountType: "FundingAccount", coinDetail: [{ coin: "USDT", equity: "3" }] },
+      ]),
+    });
+
+    expect(snapshot).toHaveLength(1);
+  });
+
   it("открытая позиция бракует Снимок: вычесть PnL система не умеет", async () => {
     await expect(
       read({

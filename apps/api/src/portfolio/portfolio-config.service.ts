@@ -22,6 +22,24 @@ export class PortfolioConfigService {
   ) {}
 
   async forUser(userId: string): Promise<Config> {
+    const config = await this.withoutCredentials(userId);
+
+    // Ключ Bybit живёт только на сервере: подпись в браузере означала бы
+    // секрет в браузере (ADR-0001). Нет ключа — Источника нет в списке вовсе,
+    // и Полнота от этого не страдает.
+    const bybit = await this.credentials.read(userId);
+    return bybit === null
+      ? config
+      : { ...config, bybit: { apiKey: bybit.key, apiSecret: bybit.secret } };
+  }
+
+  /**
+   * То же самое без ключей площадок. Нужна там, где секрет не при чём:
+   * названия Источников при чтении истории, раскладка Адресов по семействам.
+   * Расшифровывать секрет ради подписи значило бы доставать его на каждое
+   * открытие истории — и ронять её всю, стоит ключу шифрования смениться.
+   */
+  async withoutCredentials(userId: string): Promise<Config> {
     const view = await this.watchlist.list(userId);
 
     // Справочные таблицы принадлежат приложению (ADR-0006): личных
@@ -41,13 +59,7 @@ export class PortfolioConfigService {
       },
     );
 
-    // Ключ Bybit живёт только на сервере: подпись в браузере означала бы
-    // секрет в браузере (ADR-0001). Нет ключа — Источника нет в списке вовсе,
-    // и Полнота от этого не страдает.
-    const bybit = await this.credentials.read(userId);
-    return bybit === null
-      ? config
-      : { ...config, bybit: { apiKey: bybit.key, apiSecret: bybit.secret } };
+    return config;
   }
 }
 

@@ -25,15 +25,23 @@ export type BybitApiKeyInfo = {
  * та же реализация, что читает Холдинги, потому что двух способов подписать
  * запрос к одной бирже быть не должно.
  */
+/** Сколько ждать Bybit при проверке прав ключа. */
+const QUERY_API_TIMEOUT_MS = 15_000;
+
 @Injectable()
 export class BybitClient {
   constructor(private readonly transport: Transport) {}
 
-  /** Права ключа. Параметров нет — подписывается пустая строка. */
+  /**
+   * Права ключа. Параметров нет — подписывается пустая строка.
+   *
+   * Срок ожидания обязателен: владелец ждёт ответа на сохранение ключа,
+   * а биржа, принявшая соединение и замолчавшая, держала бы запрос вечно.
+   */
   async queryApi(credentials: BybitCredentials): Promise<BybitApiKeyInfo> {
     const result = await bybitSignedGet("/v5/user/query-api", [], credentials, {
       transport: this.transport,
-      signal: new AbortController().signal,
+      signal: AbortSignal.timeout(QUERY_API_TIMEOUT_MS),
       sleep: async (): Promise<void> => {},
     });
     return parseApiKeyInfo(result);
