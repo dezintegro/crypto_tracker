@@ -498,16 +498,19 @@ function byValueDesc(a: { valueUsd: number }, b: { valueUsd: number }): number {
 // ─────────── Разрез 5: по Адресу ───────────
 
 /**
- * Ключ и название группы Холдингов, у которых Адреса нет вовсе: остаток
- * на бирже вписан владельцем руками и ни на каком Адресе не лежит (ADR-0001).
+ * Ключ строки Холдингов, у которых Адреса нет вовсе: остаток на бирже
+ * вписан владельцем руками и ни на каком Адресе не лежит (ADR-0001).
  *
- * Такие Холдинги собираются в отдельную группу, а не выбрасываются и не
- * получают пустую строку вместо Адреса: выбросить их значило бы показать
- * сумму разреза меньше суммы Портфеля, а пустая строка утверждала бы Адрес,
- * которого нет.
+ * Такие Холдинги не выбрасываются и не получают пустую строку вместо Адреса:
+ * выбросить их значило бы показать сумму разреза меньше суммы Портфеля,
+ * а пустая строка утверждала бы Адрес, которого нет. Вместо Адреса строка
+ * подписана самим Источником: биржа стоит в разрезе рядом с Кошельками
+ * как ещё одно место, где лежат средства. У каждой биржи своя строка —
+ * две биржи в одной группе были бы так же неразличимы, как два Кошелька.
  */
-export const NO_ADDRESS_KEY = "no-address";
-export const NO_ADDRESS_TITLE = "Источники без Адреса";
+export function sourceRowKey(sourceId: string): string {
+  return `source:${sourceId}`;
+}
 
 /** Источник, в котором Адрес набрался, вместе с тем, сколько именно там лежит. */
 export type AddressSource = {
@@ -531,13 +534,15 @@ export type AddressAsset = {
 };
 
 export type AddressRow = {
-  /** Ключ строки: сам Адрес либо метка группы Источников без Адреса. */
+  /** Ключ строки: сам Адрес либо ключ Источника без Адреса. */
   key: string;
   /**
-   * Отсутствует ровно у группы Источников без Адреса. Полный Адрес едет
+   * Отсутствует ровно у строки Источника без Адреса. Полный Адрес едет
    * целиком: сокращать его — дело границы отображения, а не разреза.
    */
   address?: string;
+  /** Вид Источника у строки без Адреса — чем строка подписана вместо него. */
+  sourceKind?: SourceKind;
   /** Ярлык Кошелька: «холодный», «торговый». В подсчёт не входит (CONTEXT.md). */
   wallet?: string;
   /** Чем строка подписана, если ярлыка нет: сам Адрес либо название группы. */
@@ -573,38 +578,37 @@ export function byAddress(snapshot: Snapshot): Slice<AddressRow> {
   const totalValueUsd = sumValue(snapshot.holdings);
 
   // Группы собираются раздельно, а не общей картой с подставным ключом:
-  // ключ «без Адреса» в одной карте с настоящими Адресами — это ровно та
+  // ключ Источника в одной карте с настоящими Адресами — это ровно та
   // пустая строка вместо Адреса, которой здесь быть не должно.
-  const grouped = new Map<string, Holding[]>();
-  const withoutAddress: Holding[] = [];
+  const byAddr = new Map<string, Holding[]>();
+  const bySrc = new Map<string, Holding[]>();
   for (const holding of snapshot.holdings) {
-    if (holding.address === undefined) {
-      withoutAddress.push(holding);
-      continue;
-    }
-    const known = grouped.get(holding.address);
+    const groups = holding.address === undefined ? bySrc : byAddr;
+    const key = holding.address ?? holding.sourceId;
+    const known = groups.get(key);
     if (known === undefined) {
-      grouped.set(holding.address, [holding]);
+      groups.set(key, [holding]);
     } else {
       known.push(holding);
     }
   }
 
-  const rows = [...grouped].map(([address, holdings]) =>
-    addressRow(address, holdings, totalValueUsd),
-  );
-  if (withoutAddress.length > 0) {
-    rows.push(addressRow(undefined, withoutAddress, totalValueUsd));
-  }
+  const rows = [
+    ...[...byAddr].map(([address, holdings]) => addressRow(address, holdings, totalValueUsd)),
+    ...[...bySrc.values()].map((holdings) => addressRow(undefined, holdings, totalValueUsd)),
+  ];
 
   return sliceOf(snapshot, rows.sort(byValueDesc));
 }
 
+/** Строка Адреса либо, если Адреса нет, строка Источника: все Холдинги — его. */
 function addressRow(
   address: string | undefined,
   holdings: Holding[],
   totalValueUsd: number,
 ): AddressRow {
+  // У строки без Адреса Источник ровно один — по нему она и собрана.
+  const source = address === undefined ? holdings[0] : undefined;
   const valueUsd = sumValue(holdings);
 
   // Ярлык берётся из Холдингов, а не из конфигурации: заглядывать в неё
@@ -645,10 +649,11 @@ function addressRow(
   }
 
   return {
-    key: address ?? NO_ADDRESS_KEY,
+    key: address ?? sourceRowKey(source!.sourceId),
     ...(address === undefined ? {} : { address }),
+    ...(source === undefined ? {} : { sourceKind: source.sourceKind }),
     ...(wallet === undefined ? {} : { wallet }),
-    title: wallet ?? address ?? NO_ADDRESS_TITLE,
+    title: wallet ?? address ?? source!.sourceTitle,
     valueUsd,
     share: shareOf(valueUsd, totalValueUsd),
     hasUnpriced: holdings.some((holding) => holding.valueUsd === undefined),

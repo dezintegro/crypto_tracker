@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { NO_ADDRESS_TITLE, byAddress, byAsset, bySource, bySourceKind, byStability } from "./slices";
+import { byAddress, byAsset, bySource, bySourceKind, byStability } from "./slices";
 import type { Asset, Holding, Snapshot } from "./types";
 
 /**
@@ -538,21 +538,36 @@ describe("разрез по Адресу", () => {
     ]);
   });
 
-  it("собирает Источники без Адреса в отдельную группу, а не выбрасывает их", () => {
+  it("даёт Источнику без Адреса свою строку, подписанную им самим", () => {
     const slice = byAddress(snapshot);
 
     // Ни пустой строки вместо Адреса, ни потерянных денег: сумма строк
-    // разреза равна сумме Портфеля.
-    expect(slice.rows.map((row) => [row.address, row.title, row.valueUsd])).toEqual([
-      [address, address, 4750],
-      [undefined, NO_ADDRESS_TITLE, 250],
+    // разреза равна сумме Портфеля. Биржа стоит рядом с Кошельками.
+    expect(slice.rows.map((row) => [row.address, row.title, row.sourceKind, row.valueUsd])).toEqual([
+      [address, address, undefined, 4750],
+      [undefined, "Bybit", "exchange", 250],
     ]);
+    expect(slice.rows[1]!.key).toBe("source:bybit");
     expect(slice.rows.reduce((total, row) => total + row.valueUsd, 0)).toBe(
       snapshot.totalValueUsd,
     );
   });
 
-  it("не заводит группу без Адреса, когда таких Холдингов нет", () => {
+  it("две биржи — две строки, а не одна группа", () => {
+    const slice = byAddress(
+      snapshotOf([
+        holdings[4]!,
+        { ...holdings[4]!, sourceId: "okx", sourceTitle: "OKX", valueUsd: 100 },
+      ]),
+    );
+
+    expect(slice.rows.map((row) => [row.title, row.valueUsd])).toEqual([
+      ["Bybit", 250],
+      ["OKX", 100],
+    ]);
+  });
+
+  it("не заводит строк без Адреса, когда таких Холдингов нет", () => {
     const slice = byAddress(snapshotOf([holdings[0]!]));
 
     expect(slice.rows.map((row) => row.title)).toEqual([address]);
@@ -610,7 +625,7 @@ describe("Полнота разрезов", () => {
     // на месте, но суммы у них занижены — и Полнота едет вместе с ними.
     const slice = byAddress(incomplete);
 
-    expect(slice.rows.map((row) => row.title)).toEqual([address, NO_ADDRESS_TITLE]);
+    expect(slice.rows.map((row) => row.title)).toEqual([address, "Bybit"]);
     expect(slice.unavailableSources.map((source) => source.title)).toEqual(["Polygon"]);
     expect(slice.unpricedAssets).toEqual(["HYPE"]);
   });
