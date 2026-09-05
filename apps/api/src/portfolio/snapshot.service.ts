@@ -6,6 +6,7 @@ import { PrismaService } from "../prisma/prisma.service";
 import { NETWORK_TRANSPORT } from "../http/network.transport";
 import { withApiKeys } from "../http/keyed.transport";
 import { PortfolioConfigService } from "./portfolio-config.service";
+import { SnapshotStoreService } from "./snapshot-store.service";
 
 /** Что именно не вышло в Попытке. Диагностика, а не история Портфеля. */
 export type AttemptFailure = { kind: "source" | "price"; subject: string; reason: string };
@@ -16,16 +17,40 @@ export type AttemptFailure = { kind: "source" | "price"; subject: string; reason
  * попадает только полный (ADR-0011), и `stored` говорит, что именно
  * произошло.
  */
-export type AttemptResult = {
-  attemptId: string;
-  snapshot: Snapshot;
-  stored: boolean;
-  snapshotId?: string;
-  failures: AttemptFailure[];
-};
+export type AttemptResult =
+  | {
+      attemptId: string;
+      snapshot: Snapshot;
+      stored: true;
+      /** У попавшего в историю Снимка идентификатор есть всегда — это тип, а не обещание. */
+      snapshotId: string;
+      failures: AttemptFailure[];
+    }
+  | { attemptId: string; snapshot: Snapshot; stored: false; failures: AttemptFailure[] };
+
+/**
+ * Что сделал `takeIfStale`. Разбор случая обязателен: Попытка и отказ
+ * от неё — разные события, и общая форма позволила бы показать вчерашний
+ * Снимок как только что снятый.
+ */
+export type TakeOutcome =
+  | { kind: "attempt"; attempt: AttemptResult }
+  | { kind: "reused"; takenAt: Date };
 
 /** Сколько ждать обхода всех Источников, прежде чем счесть Попытку неудачной. */
 const DEFAULT_DEADLINE_MS = 60_000;
+
+/**
+ * Порог свежести: моложе этого срока Снимок считается текущим и заново
+ * не снимается.
+ *
+ * Дашборд снимает Снимок при каждом открытии, и без порога перезагрузка
+ * страницы означала бы полный обход дюжины узлов и CoinGecko. Минута выбрана
+ * так, чтобы владелец не смотрел на устаревшие деньги: она короче любого
+ * осмысленного «только что посмотрел и вернулся», но длиннее случайной
+ * двойной загрузки.
+ */
+const DEFAULT_FRESHNESS_MS = 60_000;
 
 /**
  * Сборка Снимка на сервере.
@@ -39,8 +64,26 @@ export class SnapshotService {
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: PortfolioConfigService,
+    private readonly stored: SnapshotStoreService,
     @Inject(NETWORK_TRANSPORT) private readonly transport: Transport,
   ) {}
+
+  /**
+   * Снять Снимок, если последний уже несвежий. Порог живёт здесь, а не
+   * в контроллере: периодический опрос обязан вести себя так же, а два
+   * места с одним правилом рано или поздно разойдутся.
+   *
+   * Отдельный исход `reused`, а не молчаливая подмена: владельцу показывают
+   * время Снимка, и «сняли сейчас» от «показали минутной давности» ничем
+   * не должно отличаться только внутри сервера.
+   */
+  async takeIfStale(userId: string, freshnessMs = readFreshnessMs()): Promise<TakeOutcome> {
+    const latestAt = await this.stored.latestMoment(userId);
+    if (latestAt !== undefined && Date.now() - latestAt.getTime() < freshnessMs) {
+      return { kind: "reused", takenAt: latestAt };
+    }
+    return { kind: "attempt", attempt: await this.take(userId) };
+  }
 
   async take(userId: string): Promise<AttemptResult> {
     const attempt = await this.prisma.attempt.create({ data: { userId }, select: { id: true } });
@@ -68,7 +111,7 @@ export class SnapshotService {
       return { attemptId: attempt.id, snapshot, stored: false, failures };
     }
 
-    const snapshotId = await this.store(attempt.id, userId, snapshot);
+    const snapshotId = await this.persist(attempt.id, userId, snapshot);
     return { attemptId: attempt.id, snapshot, stored: true, snapshotId, failures: [] };
   }
 
@@ -97,7 +140,7 @@ export class SnapshotService {
    * Пишет Снимок целиком одной транзакцией. Наполовину записанный Снимок был
    * бы неотличим от полного и врал бы суммой.
    */
-  private async store(attemptId: string, userId: string, snapshot: Snapshot): Promise<string> {
+  private async persist(attemptId: string, userId: string, snapshot: Snapshot): Promise<string> {
     const prices = new Map<string, { priceUsd: number; origin: string }>();
     for (const holding of snapshot.holdings) {
       if (holding.priceUsd === undefined) continue;
@@ -195,4 +238,14 @@ function priceOrigin(ref: PriceRef): string {
   // Цена без площадки — известная без всякого источника: так у количества,
   // уже выраженного в Базовой валюте.
   return ref.venue === undefined ? "declared" : "venue";
+}
+
+/**
+ * Порог свежести из окружения. Читается на каждый вызов, а не на старте:
+ * в отличие от ключа шифрования, неверное значение здесь ничего не ломает,
+ * а возможность подвинуть порог не перезапуская сервер полезна.
+ */
+function readFreshnessMs(): number {
+  const raw = Number(process.env["SNAPSHOT_FRESHNESS_MS"]);
+  return Number.isFinite(raw) && raw >= 0 ? raw : DEFAULT_FRESHNESS_MS;
 }

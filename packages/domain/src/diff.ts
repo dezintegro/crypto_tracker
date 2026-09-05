@@ -68,6 +68,16 @@ export type BaselineOptions = {
 };
 
 /**
+ * Момент, старше которого обязана быть База. Вынесен наружу затем, чтобы
+ * хранилище сужало выборку кандидатов ЭТИМ правилом, а не своим: запрос,
+ * повторяющий условие своими словами, рано или поздно разойдётся с ним
+ * на границе.
+ */
+export function baselineBorder(options: BaselineOptions): Date {
+  return new Date(options.at.getTime() - (options.horizonMs ?? DEFAULT_BASELINE_HORIZON_MS));
+}
+
+/**
  * База: последний Снимок, который старше горизонта. Не «предыдущий»: при
  * ежечасной сборке предыдущий Снимок отстоит на час, и «изменение за сутки»
  * оказалось бы изменением за час.
@@ -87,8 +97,7 @@ export function chooseBaseline<Candidate extends { at: Date }>(
   snapshots: readonly Candidate[],
   options: BaselineOptions,
 ): Candidate | undefined {
-  const horizonMs = options.horizonMs ?? DEFAULT_BASELINE_HORIZON_MS;
-  const border = options.at.getTime() - horizonMs;
+  const border = baselineBorder(options).getTime();
 
   let chosen: Candidate | undefined;
   for (const candidate of snapshots) {

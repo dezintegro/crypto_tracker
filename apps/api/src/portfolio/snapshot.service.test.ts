@@ -108,6 +108,7 @@ describe("сборка Снимка на сервере", () => {
     });
 
     const result = await snapshots.take(userId);
+    if (!result.stored) throw new Error(`Снимок не попал в историю: ${JSON.stringify(result.failures)}`);
     const attempt = await prisma.attempt.findUniqueOrThrow({
       where: { id: result.attemptId },
       include: { snapshot: true },

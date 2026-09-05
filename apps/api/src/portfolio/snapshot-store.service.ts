@@ -19,6 +19,9 @@ import { PortfolioConfigService } from "./portfolio-config.service";
  */
 const RESTORED_DECIMALS = 18;
 
+/** Снимок в истории без его содержимого: всё, что нужно выбору Базы. */
+export type SnapshotPointer = { id: string; at: Date };
+
 /**
  * Чтение истории. Снимок восстанавливается настолько, насколько это вообще
  * возможно: количество и цена — точно, потому что они хранятся; всё
@@ -37,6 +40,36 @@ export class SnapshotStoreService {
     private readonly config: PortfolioConfigService,
   ) {}
 
+  /**
+   * Указатели истории не моложе указанного момента, от свежих к старым:
+   * только идентификатор и время. Выбору Базы больше ничего не нужно,
+   * а поднимать ради сравнения дат Холдинги всех Снимков значило бы читать
+   * всю историю Портфеля на каждое открытие дашборда.
+   *
+   * Условие здесь то же, что у `chooseBaseline`, — «не моложе границы»,
+   * включительно, — потому и граница приходит из домена готовой. Без границы
+   * это просто хвост истории: нужен, когда спрашивают последний Снимок.
+   */
+  async pointers(userId: string, until?: Date, limit = 1): Promise<SnapshotPointer[]> {
+    const rows = await this.prisma.snapshot.findMany({
+      where: { userId, ...(until === undefined ? {} : { takenAt: { lte: until } }) },
+      orderBy: { takenAt: "desc" },
+      take: limit,
+      select: { id: true, takenAt: true },
+    });
+    return rows.map((row) => ({ id: row.id, at: row.takenAt }));
+  }
+
+  /** Момент последнего Снимка. Нужен порогу свежести: снимать или отдать готовый. */
+  async latestMoment(userId: string): Promise<Date | undefined> {
+    const row = await this.prisma.snapshot.findFirst({
+      where: { userId },
+      orderBy: { takenAt: "desc" },
+      select: { takenAt: true },
+    });
+    return row?.takenAt;
+  }
+
   /** Последний Снимок владельца. Ничего нет — это не ошибка, а пустая история. */
   async latest(userId: string): Promise<Snapshot | undefined> {
     const row = await this.prisma.snapshot.findFirst({
@@ -53,21 +86,6 @@ export class SnapshotStoreService {
       include: { holdings: true, prices: true },
     });
     return row === null ? undefined : this.restore(userId, row);
-  }
-
-  /**
-   * Снимки владельца, от свежих к старым. Нужны выбору Базы: он берёт
-   * последний Снимок старше горизонта, а значит должен видеть их все
-   * до нужного момента.
-   */
-  async before(userId: string, moment: Date, limit = 1): Promise<Snapshot[]> {
-    const rows = await this.prisma.snapshot.findMany({
-      where: { userId, takenAt: { lt: moment } },
-      orderBy: { takenAt: "desc" },
-      take: limit,
-      include: { holdings: true, prices: true },
-    });
-    return Promise.all(rows.map((row) => this.restore(userId, row)));
   }
 
   private async restore(
