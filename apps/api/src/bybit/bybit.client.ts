@@ -1,6 +1,8 @@
 import { Injectable } from "@nestjs/common";
+import { bybitSignedGet, BybitError } from "@crypto-tracker/domain/bybit";
 import type { Transport } from "@crypto-tracker/domain/types";
-import { bybitSignature } from "./signature";
+
+export { BybitError };
 
 /** Учётные данные для подписи одного запроса. */
 export type BybitCredentials = { apiKey: string; apiSecret: string };
@@ -17,92 +19,25 @@ export type BybitApiKeyInfo = {
   permissions: Record<string, string[]>;
 };
 
-const DEFAULT_HOST = "https://api.bybit.com";
-const RECV_WINDOW = "5000";
-
 /**
- * Ошибка, которую Bybit доносит телом при HTTP 200: `retCode` != 0. Несёт
- * код и текст `retMsg` — расхождение часов, отозванный ключ и отказ в правах
- * приезжают именно так, и текст биржи объясняет причину лучше, чем «что-то
- * пошло не так».
- */
-export class BybitError extends Error {
-  constructor(
-    readonly retCode: number,
-    readonly retMsg: string,
-  ) {
-    super(`Bybit ответил ошибкой ${retCode}: ${retMsg}`);
-    this.name = "BybitError";
-  }
-}
-
-type BybitEnvelope = { retCode?: unknown; retMsg?: unknown; result?: unknown };
-
-/**
- * Клиент Bybit V5. Транспорт внедряется, чтобы тесты подставляли ответы
- * без сети; хост по умолчанию `api.bybit.com` (равноправное зеркало —
- * `api.bytick.com`). Балансы сюда не тащатся — это отдельный тикет.
+ * Разговор с Bybit о самом ключе, а не о деньгах: права проверяются перед
+ * тем, как ключ попадёт в базу. Подпись и разбор конверта берутся из домена —
+ * та же реализация, что читает Холдинги, потому что двух способов подписать
+ * запрос к одной бирже быть не должно.
  */
 @Injectable()
 export class BybitClient {
-  constructor(
-    private readonly transport: Transport,
-    private readonly host: string = DEFAULT_HOST,
-  ) {}
+  constructor(private readonly transport: Transport) {}
 
-  /** Права ключа. Публичных параметров нет — подписывается пустая строка. */
+  /** Права ключа. Параметров нет — подписывается пустая строка. */
   async queryApi(credentials: BybitCredentials): Promise<BybitApiKeyInfo> {
-    const result = await this.signedGet("/v5/user/query-api", [], credentials);
+    const result = await bybitSignedGet("/v5/user/query-api", [], credentials, {
+      transport: this.transport,
+      signal: new AbortController().signal,
+      sleep: async (): Promise<void> => {},
+    });
     return parseApiKeyInfo(result);
   }
-
-  /**
-   * Подписанный GET. `params` задаёт порядок раз и навсегда: одна и та же
-   * строка идёт и в подпись, и в URL, поэтому их порядок не может разойтись.
-   */
-  private async signedGet(
-    path: string,
-    params: ReadonlyArray<[string, string]>,
-    credentials: BybitCredentials,
-  ): Promise<unknown> {
-    const queryString = params.map(([key, value]) => `${key}=${value}`).join("&");
-    const timestamp = Date.now().toString();
-    const signature = bybitSignature(credentials.apiSecret, {
-      timestamp,
-      apiKey: credentials.apiKey,
-      recvWindow: RECV_WINDOW,
-      payload: queryString,
-    });
-
-    const url = queryString === "" ? `${this.host}${path}` : `${this.host}${path}?${queryString}`;
-    const response = await this.transport(url, {
-      method: "GET",
-      headers: {
-        "X-BAPI-API-KEY": credentials.apiKey,
-        "X-BAPI-TIMESTAMP": timestamp,
-        "X-BAPI-SIGN": signature,
-        "X-BAPI-RECV-WINDOW": RECV_WINDOW,
-      },
-    });
-    return unwrap(response);
-  }
-}
-
-/**
- * Разворачивает конверт Bybit: ненулевой `retCode` — это ошибка, и её надо
- * донести с текстом `retMsg`, а не молча вернуть пустой результат.
- */
-function unwrap(response: unknown): unknown {
-  if (typeof response !== "object" || response === null) {
-    throw new Error("Bybit вернул не объект");
-  }
-  const envelope = response as BybitEnvelope;
-  const retCode = typeof envelope.retCode === "number" ? envelope.retCode : NaN;
-  if (retCode !== 0) {
-    const retMsg = typeof envelope.retMsg === "string" ? envelope.retMsg : "без текста";
-    throw new BybitError(Number.isNaN(retCode) ? -1 : retCode, retMsg);
-  }
-  return envelope.result;
 }
 
 function parseApiKeyInfo(result: unknown): BybitApiKeyInfo {

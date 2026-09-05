@@ -1,4 +1,5 @@
 import { decodeFunctionResult, encodeFunctionData, parseAbi } from "viem";
+import { bybitKeySource } from "./bybit";
 import { tronAddressHex } from "./tronAddress";
 import { toMinorUnits, toMinorUnitsFromText } from "./decimal";
 import { withRetry, type Sleep } from "./retry";
@@ -1996,10 +1997,15 @@ export function listSources(config: Config): Source[] {
     sources.push(tonSource(dedupeAddresses(tonAddresses, "ton"), config.tonTokens ?? []));
   }
 
-  // Незаданный остаток означает выключенный Источник: его нет в списке вовсе,
-  // поэтому он не может оказаться и в числе не ответивших. Адреса у биржи нет
-  // вовсе — это не он-чейн Источник, и списки Адресов его не касаются.
-  if (config.bybitHoldingUsd !== undefined) {
+  // Адреса у биржи нет вовсе — это не он-чейн Источник, и списки Адресов
+  // его не касаются. Ключ старше вписанного руками остатка: рядом они
+  // означали бы, что одна и та же биржа посчитана дважды, а настоящие данные
+  // всегда точнее догадки. Ни того ни другого — выключенный Источник:
+  // его нет в списке вовсе, поэтому он не может оказаться и среди
+  // не ответивших.
+  if (config.bybit !== undefined) {
+    sources.push(bybitKeySource(config.bybit, config.stableSymbols ?? []));
+  } else if (config.bybitHoldingUsd !== undefined) {
     sources.push(bybitSource(config.bybitHoldingUsd));
   }
 

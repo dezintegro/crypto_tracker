@@ -1,5 +1,5 @@
 import type { Transport, TransportInit } from "@crypto-tracker/domain/types";
-import { bybitSignString, bybitSignature } from "./signature";
+import { bybitSignString, bybitSignature } from "@crypto-tracker/domain/bybit";
 import { BybitClient, BybitError } from "./bybit.client";
 
 /** Ответ Bybit — конверт с retCode/retMsg/result при HTTP 200. */
@@ -50,7 +50,7 @@ describe("клиент Bybit", () => {
       seenInit = init;
       return { retCode: 0, retMsg: "OK", result: { readOnly: 1, permissions: {} } };
     };
-    const client = new BybitClient(spy, "https://api.bybit.com");
+    const client = new BybitClient(spy);
     await client.queryApi(CREDS);
 
     expect(seenUrl).toBe("https://api.bybit.com/v5/user/query-api");
@@ -61,7 +61,7 @@ describe("клиент Bybit", () => {
     const timestamp = headers["X-BAPI-TIMESTAMP"] ?? "";
     // Подпись сходится с той, что даёт форма над пустой строкой запроса.
     expect(headers["X-BAPI-SIGN"]).toBe(
-      bybitSignature("секрет", { timestamp, apiKey: "ключ", recvWindow: "5000", payload: "" }),
+      await bybitSignature("секрет", { timestamp, apiKey: "ключ", recvWindow: "5000", payload: "" }),
     );
     // Форма подписи над пустым payload — это ровно timestamp+apiKey+recvWindow.
     expect(bybitSignString({ timestamp, apiKey: "ключ", recvWindow: "5000", payload: "" })).toBe(

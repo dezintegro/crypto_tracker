@@ -1,3 +1,4 @@
+import { fileURLToPath } from "node:url";
 import { defineConfig } from "vitest/config";
 import swc from "unplugin-swc";
 
@@ -7,8 +8,18 @@ import swc from "unplugin-swc";
  * с зависимостью в конструкторе не соберётся, а ошибка будет выглядеть
  * как «Nest can't resolve dependencies».
  */
+/**
+ * Домен подключается ИСХОДНЫМ кодом, как и во фронте: иначе прогон тестов
+ * требовал бы сначала собрать соседний пакет, и забытая пересборка выглядела
+ * бы как «модуль не найден». Собранный dist нужен только боевому серверу.
+ */
+const domainSrc = fileURLToPath(new URL("../../packages/domain/src", import.meta.url));
+
 export default defineConfig({
   plugins: [swc.vite({ module: { type: "es6" } })],
+  resolve: {
+    alias: [{ find: /^@crypto-tracker\/domain\/(.*)$/, replacement: `${domainSrc}/$1.ts` }],
+  },
   test: {
     globals: true,
     environment: "node",
