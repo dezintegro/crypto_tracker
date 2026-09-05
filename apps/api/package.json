@@ -7,7 +7,9 @@
     "build": "nest build",
     "start": "node dist/main.js",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "prisma": "prisma",
+    "migrate": "prisma migrate deploy"
   },
   "dependencies": {
     "@crypto-tracker/domain": "workspace:*",
@@ -15,7 +17,8 @@
     "@nestjs/core": "^11.0.0",
     "@nestjs/platform-express": "^11.0.0",
     "reflect-metadata": "^0.2.2",
-    "rxjs": "^7.8.1"
+    "rxjs": "^7.8.1",
+    "@prisma/client": "^6.2.0"
   },
   "devDependencies": {
     "@nestjs/cli": "^11.0.0",
@@ -26,6 +29,7 @@
     "supertest": "^7.0.0",
     "typescript": "^5.7.3",
     "unplugin-swc": "^1.5.1",
-    "vitest": "^3.0.5"
+    "vitest": "^3.0.5",
+    "prisma": "^6.2.0"
   }
 }

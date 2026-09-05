@@ -1,0 +1,38 @@
+// Схема хранилища этапа 2. Пользователь заводится сущностью с самого начала:
+// добавить колонку сейчас стоит одну миграцию, а добавить её потом — миграцию
+// всей истории Снимков.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id        String   @id @default(uuid())
+  createdAt DateTime @default(now()) @map("created_at")
+
+  credentials ApiCredential[]
+
+  @@map("users")
+}
+
+/// Учётные данные площадки. Ключ и секрет лежат зашифрованными: дамп базы
+/// без ключа шифрования секрета не выдаёт.
+model ApiCredential {
+  id           String   @id @default(uuid())
+  userId       String   @map("user_id")
+  user         User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// Площадка, к которой относится ключ: пока только "bybit".
+  exchange     String
+  keyCipher    String   @map("key_cipher")
+  secretCipher String   @map("secret_cipher")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  @@unique([userId, exchange])
+  @@map("api_credentials")
+}

@@ -13,5 +13,11 @@ export default defineConfig({
     globals: true,
     environment: "node",
     include: ["src/**/*.test.ts"],
+    globalSetup: ["./vitest.globalSetup.ts"],
+    // Один процесс на все файлы: контейнер базы один, и параллельные наборы
+    // тестов затирали бы друг другу строки.
+    fileParallelism: false,
+    testTimeout: 30_000,
+    hookTimeout: 120_000,
   },
 });
