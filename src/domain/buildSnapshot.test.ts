@@ -1429,6 +1429,122 @@ describe("Hyperliquid", () => {
     expect(snapshot.unavailableSources).toEqual([]);
   });
 
+  /**
+   * spotMetaAndAssetCtxs как он приходит живьём: пара — это индексы двух
+   * Активов и имя, контекст — котировки под именем пары в поле coin.
+   * Контексты сопоставляются с парами по имени, не по позиции.
+   */
+  const maxPair = { tokens: [734, 0], name: "@591", index: 591, isCanonical: false };
+  const maxContext = { coin: "@591", markPx: "0.002", midPx: "0.0021" };
+
+  it("оценивает спотовый Актив вне таблицы CoinGecko по котировке самого Hyperliquid", async () => {
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport({
+        spotClearinghouseState: spotState([{ coin: "MAX", token: 734, total: "1000.0" }]),
+        spotMeta,
+        spotMetaAndAssetCtxs: [{ universe: [maxPair] }, [maxContext]],
+      }),
+      noWait,
+    );
+
+    // 1000 MAX по 0,002 USDC — два доллара, а не «без цены».
+    expect(snapshot.holdings[0]!.asset.symbol).toBe("MAX");
+    expect(snapshot.holdings[0]!.valueUsd).toBeCloseTo(2, 9);
+    expect(snapshot.unpricedAssets).toEqual([]);
+  });
+
+  it("сопоставляет котировку с парой по имени, а не по позиции в списке", async () => {
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport({
+        spotClearinghouseState: spotState([{ coin: "MAX", token: 734, total: "1000.0" }]),
+        spotMeta,
+        // Контекстов больше, чем пар, и на позиции пары MAX стоит чужая котировка.
+        spotMetaAndAssetCtxs: [
+          { universe: [maxPair] },
+          [{ coin: "PURR/USDC", markPx: "0.1" }, maxContext],
+        ],
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings[0]!.valueUsd).toBeCloseTo(2, 9);
+  });
+
+  it("не берёт котировку пары не к USDC: цена вышла бы в чужих единицах", async () => {
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport({
+        spotClearinghouseState: spotState([{ coin: "MAX", token: 734, total: "1000.0" }]),
+        spotMeta,
+        spotMetaAndAssetCtxs: [
+          { universe: [{ ...maxPair, tokens: [734, 150] }] },
+          [maxContext],
+        ],
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings[0]!.valueUsd).toBeUndefined();
+    expect(snapshot.unpricedAssets).toEqual(["MAX"]);
+  });
+
+  it("нулевая котировка ценой не считается", async () => {
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport({
+        spotClearinghouseState: spotState([{ coin: "MAX", token: 734, total: "1000.0" }]),
+        spotMeta,
+        spotMetaAndAssetCtxs: [{ universe: [maxPair] }, [{ coin: "@591", markPx: "0", midPx: null }]],
+      }),
+      noWait,
+    );
+
+    expect(snapshot.unpricedAssets).toEqual(["MAX"]);
+  });
+
+  it("предпочитает CoinGecko, пока Актив есть в таблице, и котировки не спрашивает", async () => {
+    const asked: string[] = [];
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport(
+        {
+          spotClearinghouseState: spotState([{ coin: "HYPE", token: 150, total: "1.0" }]),
+          spotMeta,
+          [PRICES]: { hyperliquid: { usd: 40 } },
+        },
+        asked,
+      ),
+      noWait,
+    );
+
+    expect(snapshot.totalValueUsd).toBe(40);
+    expect(asked.some((request) => request.includes("spotMetaAndAssetCtxs"))).toBe(false);
+  });
+
+  it("отказ котировок не делает Источник недоступным: Актив остаётся без цены", async () => {
+    const snapshot = await buildSnapshot(
+      onlyHyperliquid,
+      perpTransport({
+        spotClearinghouseState: spotState([
+          { coin: "HYPE", token: 150, total: "1.0" },
+          { coin: "MAX", token: 734, total: "1000.0" },
+        ]),
+        spotMeta,
+        spotMetaAndAssetCtxs: () => {
+          throw new Error("500");
+        },
+        [PRICES]: { hyperliquid: { usd: 40 } },
+      }),
+      noWait,
+    );
+
+    expect(snapshot.unavailableSources).toEqual([]);
+    expect(snapshot.totalValueUsd).toBe(40);
+    expect(snapshot.unpricedAssets).toEqual(["MAX"]);
+  });
+
   it("берёт число знаков из weiDecimals, а не из szDecimals", async () => {
     const snapshot = await buildSnapshot(
       onlyHyperliquid,

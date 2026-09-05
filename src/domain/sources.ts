@@ -1309,8 +1309,10 @@ const HYPERLIQUID_INFO = "https://api.hyperliquid.xyz/info";
  * идентификатор purr-2, тогда как purr — другая монета, дешевле в тридцать
  * тысяч раз. Все значения проверены живыми запросами к CoinGecko.
  *
- * Актив, которого в таблице нет, попадает в Снимок с количеством и без
- * стоимости: он виден в unpricedAssets, и сумма занижена явно.
+ * Актив, которого в таблице нет, оценивается по котировке самого
+ * Hyperliquid — см. hyperliquidSpotPrices. Без пары к USDC он попадает
+ * в Снимок с количеством и без стоимости: виден в unpricedAssets, и сумма
+ * занижена явно.
  */
 const HYPERLIQUID_COIN_IDS: Record<string, string> = {
   USDC: "usd-coin",
@@ -1395,6 +1397,80 @@ async function hyperliquidTokens(context: ReadContext): Promise<Map<number, Hype
   return tokens;
 }
 
+/** Спотовая пара из spotMetaAndAssetCtxs: какие два Актива и как она названа. */
+type HyperliquidPair = { tokens?: unknown; name?: unknown; isCanonical?: unknown };
+
+/** Котировка пары. Приходит строкой; у неликвидной пары бывает null. */
+type HyperliquidPairContext = { coin?: unknown; markPx?: unknown; midPx?: unknown };
+
+/** Индекс USDC в споте Hyperliquid: единственная котировальная валюта, которую здесь принимают за доллар. */
+const HYPERLIQUID_USDC_INDEX = 0;
+
+/**
+ * Котировки спотовых Активов от самого Hyperliquid, по индексу Актива.
+ * Нужны тем Активам, которых нет в таблице CoinGecko: пыль от раздач
+ * и свежие листинги торгуются на площадке, и её цена — не догадка по symbol,
+ * а котировка того места, где Актив лежит. Симметрично индексной цене
+ * Lighter: цена в USDC принимается за цену в долларе.
+ *
+ * Берётся только пара к USDC: пара к другому Активу дала бы цену в чужих
+ * единицах. Из двух пар к USDC предпочитается каноническая. Контексты пар
+ * сопоставляются с парами ПО ИМЕНИ, а не по позиции: живой ответ отдаёт
+ * контекстов вдвое больше, чем пар, и по позиции совпадает лишь пятая часть.
+ *
+ * Нулевая или пустая котировка ценой не считается — по той же причине,
+ * что и в источнике цен: ноль вычел бы Актив из суммы без следа в Полноте.
+ */
+async function hyperliquidSpotPrices(context: ReadContext): Promise<Map<number, number>> {
+  const response = (await hyperliquidInfo({ type: "spotMetaAndAssetCtxs" }, context)) as unknown;
+  if (!Array.isArray(response) || response.length < 2) {
+    throw new Error("Hyperliquid не отдал котировки спота: ответ не пара meta и contexts");
+  }
+  const meta = response[0] as { universe?: unknown };
+  const contexts = response[1] as unknown;
+  if (!Array.isArray(meta.universe) || !Array.isArray(contexts)) {
+    throw new Error("Hyperliquid не отдал котировки спота: нет universe или contexts");
+  }
+
+  const priceByPair = new Map<string, number>();
+  for (const item of contexts as HyperliquidPairContext[]) {
+    const price = usablePriceText(item.markPx) ?? usablePriceText(item.midPx);
+    if (typeof item.coin === "string" && price !== undefined) {
+      priceByPair.set(item.coin, price);
+    }
+  }
+
+  const prices = new Map<number, number>();
+  const canonical = new Set<number>();
+  for (const pair of meta.universe as HyperliquidPair[]) {
+    if (!Array.isArray(pair.tokens) || typeof pair.name !== "string") {
+      continue;
+    }
+    const [base, quote] = pair.tokens as unknown[];
+    if (typeof base !== "number" || quote !== HYPERLIQUID_USDC_INDEX) {
+      continue;
+    }
+    const price = priceByPair.get(pair.name);
+    if (price === undefined || canonical.has(base)) {
+      continue;
+    }
+    prices.set(base, price);
+    if (pair.isCanonical === true) {
+      canonical.add(base);
+    }
+  }
+  return prices;
+}
+
+/** Котировка из строки, если она конечна и больше нуля. */
+function usablePriceText(value: unknown): number | undefined {
+  if (typeof value !== "string") {
+    return undefined;
+  }
+  const price = Number(value);
+  return Number.isFinite(price) && price > 0 ? price : undefined;
+}
+
 /**
  * Актив, которым обеспечен перп-счёт. Спрашивается у площадки, а не берётся
  * за USDC: `meta` отдаёт `collateralToken` — ИНДЕКС спотового Актива, — и у
@@ -1462,10 +1538,12 @@ function hyperliquidSource(addresses: WatchedAddress[], stableSymbols: string[])
     kind: "perp-dex",
     read: async (context): Promise<Reading[]> => {
       const readings: Reading[] = [];
-      // Описания Активов и Актив обеспечения общие на все Адреса:
-      // запрашиваются лениво и однажды.
+      // Описания Активов, Актив обеспечения и котировки спота общие на все
+      // Адреса: запрашиваются лениво и однажды. Котировки — только когда
+      // встретился Актив вне таблицы CoinGecko.
       let tokens: Map<number, HyperliquidSpotToken> | undefined;
       let collateral: Asset | undefined;
+      let spotPrices: Map<number, number> | undefined;
 
       for (const entry of addresses) {
         const address = entry.address;
@@ -1538,6 +1616,24 @@ function hyperliquidSource(addresses: WatchedAddress[], stableSymbols: string[])
           }
 
           const coinId = HYPERLIQUID_COIN_IDS[coin];
+          let price: PriceRef = { kind: "unknown" };
+          if (coinId !== undefined) {
+            price = { kind: "coin", id: coinId };
+          } else {
+            // Неудача с котировками — не отказ Источника: остатки прочитаны,
+            // а Актив без цены виден в unpricedAssets, как и при отказе
+            // источника цен.
+            try {
+              spotPrices ??= await hyperliquidSpotPrices(context);
+            } catch {
+              spotPrices ??= new Map();
+            }
+            const priceUsd = spotPrices.get(token);
+            if (priceUsd !== undefined) {
+              price = { kind: "fixed", priceUsd };
+            }
+          }
+
           const base = PERP_BASE_ASSETS[coin];
           readings.push({
             asset: {
@@ -1546,7 +1642,7 @@ function hyperliquidSource(addresses: WatchedAddress[], stableSymbols: string[])
               decimals,
               stable: isDeclaredStable(stableSymbols, coin),
               ...(base === undefined ? {} : { base }),
-              price: coinId === undefined ? { kind: "unknown" } : { kind: "coin", id: coinId },
+              price,
             },
             // total приходит в человеческих единицах, а не в минимальных.
             amount: toMinorUnitsFromText(total, decimals),
