@@ -26,5 +26,7 @@ export async function startTestApp(): Promise<INestApplication> {
 export async function resetDatabase(app: INestApplication): Promise<void> {
   const prisma = app.get(PrismaService);
   await prisma.apiCredential.deleteMany();
+  await prisma.watchedAddress.deleteMany();
+  await prisma.enabledPerpDex.deleteMany();
   await prisma.user.deleteMany();
 }

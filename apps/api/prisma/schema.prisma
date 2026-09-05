@@ -16,6 +16,8 @@ model User {
   createdAt DateTime @default(now()) @map("created_at")
 
   credentials ApiCredential[]
+  addresses   WatchedAddress[]
+  perpDexes   EnabledPerpDex[]
 
   @@map("users")
 }
@@ -35,4 +37,41 @@ model ApiCredential {
 
   @@unique([userId, exchange])
   @@map("api_credentials")
+}
+
+/// Адрес из Списка отслеживания. Удаление мягкое: Снимки прошлого ссылаются
+/// на Адрес, и физическое удаление лишило бы их подписи Кошелька. Ярлык
+/// Кошелька живёт здесь, а не в Холдинге, — переименование применяется
+/// ко всей истории, потому что Кошелёк остался тем же Кошельком.
+model WatchedAddress {
+  id        String    @id @default(uuid())
+  userId    String    @map("user_id")
+  user      User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// Семейство Сетей: evm, bitcoin, tron, solana, ton.
+  family    String
+  address   String
+  wallet    String?
+  /// Спрашивать ли по этому Адресу перп-дексы. Смысл имеет только у EVM.
+  perp      Boolean   @default(false)
+  createdAt DateTime  @default(now()) @map("created_at")
+  deletedAt DateTime? @map("deleted_at")
+
+  /// Уникальность включает удалённые: повторное добавление того же Адреса
+  /// обязано воскресить прежнюю запись, а не завести вторую.
+  @@unique([userId, family, address])
+  @@map("watched_addresses")
+}
+
+/// Включённый перп-декс. Часть Списка отслеживания, но не свойство Адреса:
+/// это переключатель владельца, а не признак Кошелька. Отдельными строками,
+/// а не колонками, — появление третьего перп-декса не должно быть миграцией.
+model EnabledPerpDex {
+  id     String @id @default(uuid())
+  userId String @map("user_id")
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  /// Идентификатор Источника: "hyperliquid", "lighter".
+  dex    String
+
+  @@unique([userId, dex])
+  @@map("enabled_perp_dexes")
 }
