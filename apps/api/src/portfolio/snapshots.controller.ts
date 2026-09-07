@@ -1,8 +1,13 @@
 import { BadRequestException, Controller, Get, Param, Post, Query } from "@nestjs/common";
+import {
+  toWireDiff,
+  toWireSnapshot,
+  type WireDiff,
+  type WireSnapshot,
+} from "@crypto-tracker/domain/snapshotWire";
 import { CurrentUserId } from "../auth/current-user.decorator";
 import { HistoryService, type SnapshotWithDiff } from "./history.service";
 import { SnapshotService, type AttemptFailure } from "./snapshot.service";
-import { toWireDiff, toWireSnapshot, type WireDiff, type WireSnapshot } from "./snapshot.wire";
 
 /**
  * Съёмка и чтение разделены намеренно. `GET` отдаёт готовое мгновенно

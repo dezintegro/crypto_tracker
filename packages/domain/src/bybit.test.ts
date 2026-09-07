@@ -1,3 +1,4 @@
+import { restoreAsset } from "./assets";
 import { bybitKeySource, bybitSignString, bybitSignature, BybitError } from "./bybit";
 import type { ReadContext, Reading, TransportInit } from "./types";
 
@@ -147,6 +148,20 @@ describe("Источник Bybit", () => {
     expect(reading?.asset.price).toEqual({ kind: "coin", id: "usd-coin" });
     // Один USDC на бирже — это ровно один USDC при выводе.
     expect(reading?.asset.base).toBe("USDC");
+  });
+
+  it("Актив съёмки и он же, поднятый из истории, — один и тот же", async () => {
+    // Правило толкования одно на съёмку и на восстановление. Два правила —
+    // это два разных Портфеля: свежий Снимок сводит BTC биржи с BTC в Сети
+    // в одну строку разреза, а перечитанный из истории — уже нет.
+    const [reading] = await read({
+      "/v5/account/wallet-balance": cleanWallet,
+      "/v5/asset/asset-overview": overview([
+        { accountType: "FundingAccount", coinDetail: [{ coin: "BTC", equity: "1" }] },
+      ]),
+    });
+
+    expect(reading?.asset).toEqual(restoreAsset("bybit:BTC", "BTC", 18));
   });
 
   it("монета вне справочника получает тот же ключ и цену от самой биржи", async () => {

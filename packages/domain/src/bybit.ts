@@ -1,5 +1,6 @@
+import { runtimeAsset } from "./assets";
 import { toMinorUnitsFromText } from "./decimal";
-import type { Asset, PriceRef, ReadContext, Reading, Source } from "./types";
+import type { Asset, ReadContext, Reading, Source } from "./types";
 
 /**
  * Bybit — Источник вида «биржа»: читается по ключу, Адреса у него нет вовсе.
@@ -49,35 +50,6 @@ const COUNTED_ACCOUNTS: Record<string, string> = {
   CopyTrading: "копитрейдинг",
   MarginStakedSOL: "стейкинг SOL",
   Alpha: "Alpha",
-};
-
-/**
- * Базовые активы монет биржи: один USDC на Bybit — это ровно один USDC
- * при выводе, поэтому в разрезе по Активу он встаёт в одну строку
- * с он-чейновым (ADR-0007). Что биржа может встать — свойство расписки,
- * а не её номинала.
- */
-const BASE_ASSETS: Record<string, string> = {
-  USDT: "USDT",
-  USDC: "USDC",
-  BTC: "BTC",
-  ETH: "ETH",
-  SOL: "SOL",
-};
-
-/**
- * Идентификаторы цены. Объявляются поимённо и никогда не выводятся
- * из symbol: символы не уникальны, и совпадение по ним показало бы чужую
- * цену при полном Снимке. Монета без записи остаётся без цены — Полноту
- * это не ломает, и видна она отдельной строкой (тикет 06 научится
- * спрашивать её котировку у самой биржи).
- */
-const COIN_IDS: Record<string, string> = {
-  BTC: "bitcoin",
-  ETH: "ethereum",
-  SOL: "solana",
-  USDT: "tether",
-  USDC: "usd-coin",
 };
 
 export type BybitCredentials = {
@@ -255,33 +227,29 @@ function readEquityUnit(extMap: unknown): string | undefined {
  * Монета биржи как Актив. Справочник обогащает, но не пропускает: монета
  * без записи получает тот же ключ и остаётся Активом, а не выпадает.
  *
- * Цена берётся у CoinGecko, если идентификатор объявлен, и у самой биржи,
- * если нет. Второе — не запасной путь, а основной: на живом аккаунте почти
- * ни одной монеты в справочнике нет, и без котировок площадки биржа приехала
- * бы в Снимок практически целиком без стоимости (ADR-0012).
+ * Ключ выводится механически и не меняется, когда монету впишут
+ * в справочник: он и внешний ключ всей истории тоже. Всё остальное ставит
+ * `runtimeAsset` — то самое правило, которым Актив биржи ВОССТАНАВЛИВАЕТСЯ
+ * при чтении истории. Своё правило здесь означало бы, что свежий Снимок
+ * и он же, поднятый из базы, — два разных Портфеля.
  */
-function bybitAsset(coin: string, stableSymbols: string[], venuePrices: Map<string, number>): Asset {
-  const base = BASE_ASSETS[coin];
-  const coinId = COIN_IDS[coin];
-  const venuePrice = venuePrices.get(coin);
+function bybitAsset(coin: string, stableSymbols: string[]): Asset {
+  return runtimeAsset(`bybit:${coin}`, coin, WORKING_DECIMALS, stableSymbols);
+}
 
-  let price: PriceRef = { kind: "unknown" };
-  if (coinId !== undefined) {
-    price = { kind: "coin", id: coinId };
-  } else if (venuePrice !== undefined) {
-    price = { kind: "fixed", priceUsd: venuePrice, venue: "Bybit" };
-  }
-
-  return {
-    // Ключ выводится механически и не меняется, когда монету впишут
-    // в справочник: он и внешний ключ всей истории тоже.
-    key: `bybit:${coin}`,
-    symbol: coin,
-    decimals: WORKING_DECIMALS,
-    stable: stableSymbols.includes(coin),
-    ...(base === undefined ? {} : { base }),
-    price,
-  };
+/**
+ * Цена от самой биржи — там, где справочного идентификатора нет. Это не
+ * запасной путь, а основной: на живом аккаунте почти ни одной монеты
+ * в справочнике нет, и без котировок площадки биржа приехала бы в Снимок
+ * практически целиком без стоимости (ADR-0012).
+ *
+ * Объявленный идентификатор при этом не перебивается: у цены из справочника
+ * есть второе мнение, а у слова биржи о собственной монете — нет.
+ */
+function bybitPriced(asset: Asset, venuePrices: Map<string, number>): Asset {
+  const priceUsd = venuePrices.get(asset.symbol);
+  if (priceUsd === undefined) return asset;
+  return { ...asset, price: { kind: "fixed", priceUsd, venue: "Bybit" } };
 }
 
 /**
@@ -406,8 +374,7 @@ export function bybitKeySource(credentials: BybitCredentials, stableSymbols: str
       // Котировки спрашиваются лениво и однажды: если все монеты объявлены
       // в справочнике, лишний запрос не нужен вовсе.
       let venuePrices: Map<string, number> | undefined;
-      const pricesFor = async (coin: string): Promise<Map<string, number>> => {
-        if (COIN_IDS[coin] !== undefined) return new Map();
+      const pricesOnce = async (): Promise<Map<string, number>> => {
         if (venuePrices === undefined) {
           try {
             venuePrices = await bybitSpotPrices(credentials, context);
@@ -441,8 +408,12 @@ export function bybitKeySource(credentials: BybitCredentials, stableSymbols: str
             );
           }
 
+          const asset = bybitAsset(value.coin, stableSymbols);
           readings.push({
-            asset: bybitAsset(value.coin, stableSymbols, await pricesFor(value.coin)),
+            // Котировка площадки спрашивается только для монеты без записи
+            // в справочнике — и именно здесь, а не в bybitAsset: пока такая
+            // монета не встретилась, запроса нет вовсе.
+            asset: asset.price.kind === "unknown" ? bybitPriced(asset, await pricesOnce()) : asset,
             amount: toMinorUnitsFromText(value.equity, WORKING_DECIMALS),
             account: category === undefined ? title : `${title} · ${category}`,
           });

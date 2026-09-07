@@ -1,7 +1,16 @@
 import { describe, expect, it } from "vitest";
-import { networks, solanaTokens, stableSymbols, tonTokens, tronTokens, withReference } from "./assets";
+import {
+  networks,
+  restoreAsset,
+  solanaTokens,
+  stableSymbols,
+  tonTokens,
+  tronTokens,
+  withReference,
+} from "./assets";
+import { byAsset } from "./slices";
 import { listSources } from "./sources";
-import type { TokenAsset } from "./types";
+import type { Asset, Holding, Snapshot, TokenAsset } from "./types";
 
 /**
  * Справочные данные проверяются как данные: не «работает ли код», а «то ли
@@ -223,5 +232,135 @@ describe("ключи Активов", () => {
   it("не повторяются между Сетями: один symbol в разных Сетях — разные Активы", () => {
     const keys = networks.flatMap((network) => network.tokens.map((token) => token.key));
     expect(new Set(keys).size).toBe(keys.length);
+  });
+});
+
+/**
+ * Холдинг из готового Актива. Разрезу нужны Источник, стоимость и сам Актив;
+ * количество здесь роли не играет — по местам оно не складывается.
+ */
+function holdingOf(sourceId: string, asset: Asset, valueUsd: number): Holding {
+  return {
+    sourceId,
+    sourceTitle: sourceId,
+    sourceKind: sourceId === "bybit" ? "exchange" : "onchain",
+    asset,
+    amount: 1n,
+    priceUsd: valueUsd,
+    valueUsd,
+  };
+}
+
+/** Полный Снимок из готовых Холдингов: истории и Полноте здесь взяться неоткуда. */
+function snapshotOf(holdings: Holding[]): Snapshot {
+  return {
+    at: new Date("2026-03-01T12:00:00.000Z"),
+    holdings,
+    totalValueUsd: holdings.reduce((total, holding) => total + (holding.valueUsd ?? 0), 0),
+    unavailableSources: [],
+    unpricedAssets: [],
+    venuePricedAssets: [],
+    priceFailures: [],
+  };
+}
+
+describe("восстановление Актива по ключу", () => {
+  it("Актив из справочника восстанавливается целиком, а масштаб берётся снаружи", () => {
+    // Масштаб приходит от того, кто прочитал количество: в истории он общий
+    // для всех Холдингов, и справочный перекрыл бы его чужим.
+    const eth = restoreAsset("coin:ethereum", "ETH", 18);
+
+    expect(eth.price).toEqual({ kind: "coin", id: "ethereum" });
+    expect(eth.base).toBe("ETH");
+    expect(restoreAsset("coin:ethereum", "ETH", 8).decimals).toBe(8);
+  });
+
+  it("стабильность Актива вне справочника ставится по символу, а не пустой", () => {
+    // Монет биржи в справочнике почти нет, и пустая стабильность занижает
+    // стабильную долю Портфеля на весь USDT с биржи — в истории и в Диффе.
+    expect(restoreAsset("bybit:USDT", "USDT", 18).stable).toBe(true);
+    expect(restoreAsset("hyperliquid:USDE", "USDE", 18).stable).toBe(true);
+    expect(restoreAsset("bybit:XYZ", "XYZ", 18).stable).toBe(false);
+  });
+
+  it("Базовый актив вне справочника ставится по символу тем же правилом, что при съёмке", () => {
+    // Иначе формы одной монеты разъезжаются по разным строкам разреза
+    // (ADR-0007) ровно тогда, когда Снимок прочитан из истории.
+    expect(restoreAsset("bybit:BTC", "BTC", 18).base).toBe("BTC");
+    expect(restoreAsset("hyperliquid:USDT0", "USDT0", 18).base).toBe("USDT");
+    expect(restoreAsset("bybit:XYZ", "XYZ", 18).base).toBeUndefined();
+  });
+
+  it("котировка вне справочника восстанавливается: тождественность Актива держится на ней", () => {
+    // Без котировки отождествление падает на ключ, и BTC биржи отделяется
+    // от BTC в Сети — тот же Портфель выглядит по-разному в зависимости
+    // от того, свежий Снимок или перечитанный.
+    expect(restoreAsset("bybit:BTC", "BTC", 18).price).toEqual({ kind: "coin", id: "bitcoin" });
+    expect(restoreAsset("hyperliquid:HYPE", "HYPE", 8).price).toEqual({
+      kind: "coin",
+      id: "hyperliquid",
+    });
+  });
+
+  it("BTC биржи из истории встаёт в одну строку раскрытия с BTC в Сети", () => {
+    // Это та же проверка деньгами: две формы вместо одной — это два места
+    // одного и того же биткойна, показанные владельцу как разные Активы.
+    const restored = holdingOf("bybit", restoreAsset("bybit:BTC", "BTC", 18), 100);
+    const onchain = holdingOf("bitcoin", restoreAsset("coin:bitcoin", "BTC", 8), 100);
+    const rows = byAsset(snapshotOf([restored, onchain])).rows;
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.symbol).toBe("BTC");
+    expect(rows[0]?.forms).toHaveLength(1);
+  });
+
+  it("монеты, объявленные поимённо, тоже в справочнике: BTC Сети восстанавливается целиком", () => {
+    // Нативные монеты Bitcoin, Tron, Solana и TON объявлены не таблицей,
+    // а по одной, и в справочник по ключу попадают отдельной строкой.
+    // Забытые там, они поднимались бы из истории без котировки и Базового
+    // актива — то есть отваливались бы в разрезе в собственную строку.
+    expect(restoreAsset("coin:bitcoin", "BTC", 8).base).toBe("BTC");
+    expect(restoreAsset("coin:solana", "SOL", 9).price).toEqual({ kind: "coin", id: "solana" });
+    expect(restoreAsset("coin:tron", "TRX", 6).base).toBe("TRX");
+    expect(restoreAsset("coin:the-open-network", "TON", 9).base).toBe("TON");
+    // Доллар ручного ввода: потерянная стабильность выкинула бы его
+    // из стабильной доли Портфеля при перечитывании Снимка.
+    expect(restoreAsset("usd", "USD", 18).stable).toBe(true);
+  });
+
+  it("правило Источника не растекается на соседей: BTC перп-декса — не биткойн биржи", () => {
+    // Спот перп-декса — не витрина биржи: тикер там занимает тот, кто его
+    // занял, и «одна единица равна одной единице» без сверки было бы
+    // догадкой, складывающей в одну строку разные деньги.
+    expect(restoreAsset("hyperliquid:BTC", "BTC", 8).base).toBeUndefined();
+    expect(restoreAsset("hyperliquid:BTC", "BTC", 8).price).toEqual({ kind: "unknown" });
+    expect(restoreAsset("lighter:BTC", "BTC", 6).base).toBeUndefined();
+  });
+
+  it("не выдумывает цену: Актив вне справочника виден количеством без стоимости", () => {
+    // Котировка по символу показала бы чужую цену при формально полном Снимке.
+    expect(restoreAsset("bybit:XYZ", "XYZ", 8)).toEqual({
+      key: "bybit:XYZ",
+      symbol: "XYZ",
+      decimals: 8,
+      stable: false,
+      price: { kind: "unknown" },
+    });
+    // Котировку Lighter отдаёт вместе с остатком, и в истории её нет:
+    // справочных идентификаторов у этого Источника не заведено вовсе.
+    expect(restoreAsset("lighter:USDC", "USDC", 6).price).toEqual({ kind: "unknown" });
+  });
+
+  it("Источник, которого система не знает, толкуется пустым, а не чужими таблицами", () => {
+    // Ключ несёт Источник первым сегментом. Незнакомый — это Источник,
+    // выключённый или ещё не написанный: его строка истории остаётся строкой
+    // с количеством, а не получает Базовый актив от тёзки с биржи.
+    expect(restoreAsset("okx:BTC", "BTC", 8)).toEqual({
+      key: "okx:BTC",
+      symbol: "BTC",
+      decimals: 8,
+      stable: false,
+      price: { kind: "unknown" },
+    });
   });
 });

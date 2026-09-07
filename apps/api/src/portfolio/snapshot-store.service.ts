@@ -1,8 +1,8 @@
 import { Injectable } from "@nestjs/common";
-import { withReference } from "@crypto-tracker/domain/assets";
+import { restoreAsset } from "@crypto-tracker/domain/assets";
 import { toMinorUnitsFromText } from "@crypto-tracker/domain/decimal";
 import { sourceTitles } from "@crypto-tracker/domain/sources";
-import type { Asset, Holding, Snapshot } from "@crypto-tracker/domain/types";
+import type { Holding, Snapshot } from "@crypto-tracker/domain/types";
 import { PrismaService } from "../prisma/prisma.service";
 import { WatchlistService } from "../watchlist/watchlist.service";
 import { PortfolioConfigService } from "./portfolio-config.service";
@@ -28,9 +28,17 @@ export type SnapshotPointer = { id: string; at: Date };
  * остальное — из справочника, потому что интерпретация принадлежит ему
  * (ADR-0006).
  *
- * Актив, которого в справочнике нет — обнаруженный в рантайме токен пары
- * или монета биржи, — восстанавливается по своему ключу и сохранённому
- * символу. Это единственное, что о нём вообще известно, и это честно.
+ * Актив, которого в справочнике нет — монета биржи или запись перп-декса, —
+ * восстанавливается по ключу и сохранённому символу ТЕМ ЖЕ правилом, которым
+ * его собирала съёмка (`runtimeAsset`): и стабильность, и Базовый актив,
+ * и котировка. Иначе прочитанный из истории USDT биржи оказался бы
+ * волатильным, а BTC биржи — отдельной от он-чейнового BTC строкой разреза:
+ * тождественность Актива держится на котировке.
+ *
+ * Цену, которую отдала сама площадка (`origin` равен venue), восстановление
+ * в Актив не возвращает, и разрезу это безразлично — `fixed` и `unknown`
+ * отождествляются одинаково, по ключу. Само число приезжает в Холдинге
+ * из таблицы цен, а подпись площадки — в venuePricedAssets ниже.
  */
 @Injectable()
 export class SnapshotStoreService {
@@ -116,7 +124,6 @@ export class SnapshotStoreService {
     // что Кошелёк остался тем же Кошельком (ADR-0009).
     const wallets = await this.walletLabels(userId);
     const titles = await this.sourceTitles(userId);
-    const known = referenceAssets();
     const prices = new Map(row.prices.map((price) => [price.assetKey, Number(price.priceUsd)]));
     // Кто дал цену — хранится, поэтому и восстанавливается: без этого список
     // ADR-0012 приезжал бы на фронт всегда пустым, а `origin` был бы колонкой,
@@ -126,7 +133,13 @@ export class SnapshotStoreService {
     );
 
     const holdings: Holding[] = row.holdings.map((holding) => {
-      const asset = restoreAsset(known, holding.assetKey, holding.symbol);
+      // Восстановление — доменное, одно на всех: свой экземпляр этого правила
+      // здесь означал бы, что Снимок, поднятый из базы, и он же, собранный
+      // съёмкой, — два разных Портфеля. Масштаб задаётся общим для всей
+      // истории, а не берётся из справочника: количество в базе лежит
+      // десятичным числом, и подставить чужой масштаб значило бы прочитать
+      // его неверно.
+      const asset = restoreAsset(holding.assetKey, holding.symbol, RESTORED_DECIMALS);
       const decimal = holding.amount.toFixed();
       const amount = restoreAmount(decimal);
       const priceUsd = prices.get(holding.assetKey);
@@ -219,31 +232,3 @@ function restoreAmount(text: string): bigint {
   return toMinorUnitsFromText(text, RESTORED_DECIMALS);
 }
 
-/** Справочник по ключу Актива: то, что приложение знает о нём сегодня. */
-function referenceAssets(): Map<string, Asset> {
-  const { config } = withReference({});
-  const index = new Map<string, Asset>();
-  for (const network of config.networks) {
-    index.set(network.nativeAsset.key, network.nativeAsset);
-    for (const token of network.tokens) index.set(token.key, token);
-  }
-  for (const table of [config.tronTokens, config.solanaTokens, config.tonTokens]) {
-    for (const token of table ?? []) index.set(token.key, token);
-  }
-  return index;
-}
-
-/**
- * Актив восстановленного Холдинга. Масштаб задаётся общим для всей истории,
- * а не берётся из справочника: количество в базе лежит десятичным числом,
- * и подставить чужой масштаб значило бы прочитать его неверно.
- */
-function restoreAsset(known: Map<string, Asset>, key: string, symbol: string): Asset {
-  const reference = known.get(key);
-  if (reference !== undefined) {
-    return { ...reference, decimals: RESTORED_DECIMALS };
-  }
-  // Актив, обнаруженный в рантайме и в справочник не попавший: известны
-  // только ключ и символ, и выдумывать остальное нельзя.
-  return { key, symbol, decimals: RESTORED_DECIMALS, stable: false, price: { kind: "unknown" } };
-}

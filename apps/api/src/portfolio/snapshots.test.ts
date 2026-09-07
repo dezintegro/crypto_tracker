@@ -40,9 +40,21 @@ function answersWith(usdt: string, priceUsd = 1): Answers {
     "/v5/user/query-api": READ_ONLY_KEY,
     "/v5/account/wallet-balance": NO_POSITIONS,
     "/v5/asset/asset-overview": overview([{ coin: "USDT", equity: usdt }]),
-    "api.coingecko.com": { tether: { usd: priceUsd } },
+    "api.coingecko.com": { tether: { usd: priceUsd }, bitcoin: { usd: 100_000 } },
   };
 }
+
+/**
+ * Адрес Bitcoin с настоящей контрольной суммой и остаток на нём, как его
+ * отдаёт blockstream. Из всех семейств это самое дешёвое в подмене: один
+ * запрос с одним ответом, тогда как узел EVM потребовал бы кодировать
+ * мультиколл — то есть проверять кодировщик, а не свежесть.
+ */
+const BITCOIN = "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa";
+const ONE_BTC = {
+  chain_stats: { funded_txo_sum: 100_000_000, spent_txo_sum: 0 },
+  mempool_stats: { funded_txo_sum: 0, spent_txo_sum: 0 },
+};
 
 describe("эндпоинты Снимка", () => {
   let app: INestApplication;
@@ -61,6 +73,14 @@ describe("эндпоинты Снимка", () => {
       .set("Authorization", bearer());
   const attempts = (query = ""): request.Test =>
     request(app.getHttpServer()).get(`/attempts${query}`).set("Authorization", bearer());
+  /** Правка Списка идёт тем же путём, что и из браузера: через HTTP. */
+  const addAddress = (body: object): request.Test =>
+    request(app.getHttpServer()).post("/watchlist").set("Authorization", bearer()).send(body);
+  const renameWallet = (id: string, body: object): request.Test =>
+    request(app.getHttpServer())
+      .patch(`/watchlist/${id}`)
+      .set("Authorization", bearer())
+      .send(body);
 
   beforeEach(async () => {
     // Порог свежести выключен: почти каждый набор снимает два Снимка подряд,
@@ -179,6 +199,47 @@ describe("эндпоинты Снимка", () => {
     if (second.outcome !== "reused") return;
     expect(second.snapshotId).toBe(first.snapshotId);
     expect(await prisma.snapshot.count()).toBe(1);
+  });
+
+  it("добавленный Адрес делает готовый Снимок несвежим: сервер снимает заново", async () => {
+    const first = await snap();
+    if (first.outcome !== "stored") throw new Error("Снимок не попал в историю");
+
+    // Порог с запасом: по одному только времени второй POST вернул бы первый
+    // Снимок — тот, в котором нового Кошелька нет.
+    process.env["SNAPSHOT_FRESHNESS_MS"] = String(DAY);
+    answers = { ...answersWith("10"), "blockstream.info": ONE_BTC };
+
+    const added = await addAddress({ family: "bitcoin", address: BITCOIN, wallet: "холодный" });
+    expect(added.status).toBe(201);
+
+    const second = await snap();
+    expect(second.outcome).toBe("stored");
+    if (second.outcome !== "stored") return;
+
+    expect(second.snapshotId).not.toBe(first.snapshotId);
+    // Средства нового Кошелька в Портфеле есть: Снимок снят по нынешнему Списку.
+    expect(second.snapshot.holdings.map((holding) => holding.asset.symbol)).toContain("BTC");
+    expect(await prisma.snapshot.count()).toBe(2);
+  });
+
+  it("переименование Кошелька готовый Снимок несвежим не делает", async () => {
+    answers = { ...answersWith("10"), "blockstream.info": ONE_BTC };
+    const added = await addAddress({ family: "bitcoin", address: BITCOIN, wallet: "холодный" });
+    const first = await snap();
+    if (first.outcome !== "stored") throw new Error("Снимок не попал в историю");
+
+    process.env["SNAPSHOT_FRESHNESS_MS"] = String(DAY);
+    await renameWallet((added.body as { id: string }).id, { wallet: "основной" });
+
+    // Сеть отвечает ошибкой на всё: пересъёмка уронила бы набор. Ярлык
+    // подставляется при чтении, и заново обходить дюжину узлов ради него
+    // значило бы снимать Снимок на каждое переименование.
+    answers = { "": new Error("сеть трогать не должны были") };
+    const second = await snap();
+    expect(second.outcome).toBe("reused");
+    if (second.outcome !== "reused") return;
+    expect(second.snapshotId).toBe(first.snapshotId);
   });
 
   it("GET /snapshots/latest отдаёт последний Снимок и Дифф с Базой", async () => {

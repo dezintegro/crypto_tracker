@@ -10,16 +10,29 @@ import { RESTORED_DECIMALS, SnapshotStoreService } from "./snapshot-store.servic
 
 /** Что именно не вышло в Попытке. Диагностика, а не история Портфеля. */
 export type AttemptFailure = {
-  kind: "source" | "price" | "asset";
+  kind: "source" | "price" | "asset" | "composition";
   subject: string;
   reason: string;
 };
 
 /**
- * Исход Попытки. Снимок отдаётся ВСЕГДА, даже когда он неполон: свежий
- * неполный честнее вчерашней суммы, выданной за текущую. В историю при этом
- * попадает только полный (ADR-0011), и `stored` говорит, что именно
- * произошло.
+ * Отметка состава Источников: то значение `User.sourcesChangedAt`, которое
+ * Попытка прочитала перед чтением самого состава. `null` — правок не было
+ * вовсе.
+ *
+ * Это метка, а не момент: её сравнивают на равенство со значением, а не
+ * на «раньше — позже» с чужими часами.
+ */
+type SourcesMark = Date | null;
+
+/**
+ * Исход Попытки. Снимок отдаётся ВСЕГДА, даже когда в историю он не пошёл:
+ * свежий Снимок с названным изъяном честнее вчерашней суммы, выданной
+ * за текущую. `stored` говорит, что именно произошло, а `failures` — почему.
+ *
+ * В историю не идут двое: неполный (ADR-0011) и снятый по составу, который
+ * к моменту записи уже изменился. Второй полон, но не сравним с соседями
+ * по истории — а ради сравнимости история и хранится.
  */
 export type AttemptResult =
   | {
@@ -76,8 +89,15 @@ export class SnapshotService {
    * Съёмки, идущие прямо сейчас, по владельцу. В памяти процесса, а не в базе:
    * это защита от двойного клика, а не распределённая блокировка. Воркер,
    * когда появится, будет ходить сюда же — и в одном процессе с API.
+   *
+   * Отметка состава хранится вместе с обещанием: присоединяться к обходу,
+   * читавшему ДРУГОЙ состав, нельзя — он вернёт Снимок без только что
+   * заведённого Кошелька, да ещё и с исходом «снят только что».
    */
-  private readonly running = new Map<string, Promise<AttemptResult>>();
+  private readonly running = new Map<
+    string,
+    { mark: SourcesMark; attempt: Promise<AttemptResult> }
+  >();
 
   /**
    * Снять Снимок, если последний уже несвежий. Порог живёт здесь, а не
@@ -90,24 +110,112 @@ export class SnapshotService {
    */
   async takeIfStale(userId: string, freshnessMs = readFreshnessMs()): Promise<TakeOutcome> {
     const latestAt = await this.stored.latestMoment(userId);
-    if (latestAt !== undefined && Date.now() - latestAt.getTime() < freshnessMs) {
+    // Отметка состава читается ОДНИМ запросом вместе с отметкой последнего
+    // Снимка — и до всего остального. Она нужна на обоих путях: на пути
+    // «отдать готовый» ею сверяется Снимок, на пути «снимать» она уезжает
+    // в новую Попытку.
+    const { mark, latest } = await this.marks(userId);
+
+    if (
+      latestAt !== undefined &&
+      Date.now() - latestAt.getTime() < freshnessMs &&
+      // Свежесть — это не только «снят недавно», но и «снят по тому, что
+      // отслеживается сейчас»: иначе владелец заведёт Кошелёк, вернётся
+      // на дашборд и получит по порогу свежести Снимок без него.
+      //
+      // Снимка нет — переиспользовать нечего; сюда мы попадаем только гонкой
+      // с чисткой истории.
+      latest !== undefined &&
+      sameMark(latest, mark)
+    ) {
       return { kind: "reused", takenAt: latestAt };
     }
 
     // Порог свежести разводит запросы во ВРЕМЕНИ, но два одновременных
     // открытия страницы он не разводит: оба видят одинаково несвежую историю
-    // и оба уходят обходить дюжину узлов. Второй присоединяется к первому,
-    // а не заводит вторую Попытку с теми же числами.
+    // и оба уходят обходить дюжину узлов. Второе открытие присоединяется
+    // к первому, а не заводит вторую Попытку с теми же числами.
+    //
+    // Присоединяется, ОДНАКО, только пока состав тот же. Правка, пришедшая
+    // после начала идущего обхода, в него не попала, и присоединившийся
+    // получил бы Снимок без нового Кошелька за подписью «снят только что»;
+    // поэтому правка посреди съёмки заводит вторую Попытку параллельно
+    // первой. Цена — лишний обход дюжины узлов, и она названа: врущая сумма
+    // дороже.
     const running = this.running.get(userId);
-    if (running !== undefined) return { kind: "attempt", attempt: await running };
+    if (running !== undefined && sameMark(running.mark, mark)) {
+      return { kind: "attempt", attempt: await running.attempt };
+    }
 
-    const attempt = this.take(userId).finally(() => this.running.delete(userId));
-    this.running.set(userId, attempt);
+    // Отметка уезжает в Попытку прочитанной ДО состава — тем же значением,
+    // которым сверялся готовый Снимок.
+    const attempt = this.take(userId, mark).finally(() => {
+      // Сверка по самому обещанию: если правка состава уже завела вторую
+      // съёмку, окончание первой не должно выкидывать из карты чужую запись.
+      // По отметке сверять нельзя — у двух записей она разная только потому,
+      // что иначе вторая бы не завелась, и это совпадение, а не признак.
+      if (this.running.get(userId)?.attempt === attempt) this.running.delete(userId);
+    });
+    this.running.set(userId, { mark, attempt });
     return { kind: "attempt", attempt: await attempt };
   }
 
-  async take(userId: string): Promise<AttemptResult> {
-    const attempt = await this.prisma.attempt.create({ data: { userId }, select: { id: true } });
+  /**
+   * Нынешняя отметка состава и отметка, с которой снят последний Снимок.
+   *
+   * Одним запросом, потому что это одно решение: сравниваются два ЗНАЧЕНИЯ
+   * одной и той же колонки, и разъехаться им негде. Сравнивать метки времени
+   * между собой — вот чего здесь нет намеренно: время правки ставится часами
+   * процесса при UPDATE, а видимой правка становится только при COMMIT,
+   * и съёмка, начатая внутри этого окна, читает состав БЕЗ правки, но
+   * по часам выглядит начатой ПОСЛЕ неё. Сравнение значений этой щели
+   * не имеет вовсе: прочитала старое значение — значит, читала и старый
+   * состав.
+   *
+   * Правило серверное, а не признак «снять обязательно» от фронта: такой
+   * признак пришлось бы не забыть в каждом месте, где состав правится,
+   * а забыть его — молчаливая ошибка. Воркер и второй браузер получают
+   * то же правило тем же вызовом.
+   */
+  private async marks(
+    userId: string,
+  ): Promise<{ mark: SourcesMark; latest: SourcesMark | undefined }> {
+    const owner = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: {
+        sourcesChangedAt: true,
+        // Тот же порядок, что и у `latestMoment`: речь про тот самый Снимок,
+        // который порог и разрешил бы переиспользовать.
+        snapshots: {
+          orderBy: { takenAt: "desc" },
+          take: 1,
+          select: { attempt: { select: { sourcesChangedAt: true } } },
+        },
+      },
+    });
+    const snapshot = owner?.snapshots[0];
+    return {
+      mark: owner?.sourcesChangedAt ?? null,
+      latest: snapshot === undefined ? undefined : snapshot.attempt.sourcesChangedAt,
+    };
+  }
+
+  /**
+   * Отметка состава приходит снаружи, когда съёмку заводит `takeIfStale`:
+   * он прочитал её раньше и той же отметкой пометил съёмку в карте идущих.
+   * Прочитать её здесь заново значило бы, что Попытка объявляет один состав,
+   * а присоединение к ней проверяет другой.
+   */
+  async take(userId: string, mark?: SourcesMark): Promise<AttemptResult> {
+    // Читается ПЕРЕД составом: правка, зафиксированная между двумя чтениями,
+    // попадёт в состав, но не в отметку, и Попытка забракуется зря — лишний
+    // обход. Обратный порядок ошибался бы в другую сторону: Снимок без правки
+    // с отметкой правки, то есть тихо и в историю.
+    const sourcesChangedAt = mark === undefined ? await this.currentMark(userId) : mark;
+    const attempt = await this.prisma.attempt.create({
+      data: { userId, sourcesChangedAt },
+      select: { id: true },
+    });
 
     let snapshot: Snapshot;
     try {
@@ -132,8 +240,25 @@ export class SnapshotService {
       return { attemptId: attempt.id, snapshot, stored: false, failures };
     }
 
-    const snapshotId = await this.persist(attempt.id, userId, snapshot);
+    const snapshotId = await this.persist(attempt.id, userId, snapshot, sourcesChangedAt);
+    if (snapshotId === undefined) {
+      // Снимок полон, но снят по составу, которого уже нет. Владельцу он
+      // всё равно отдаётся — свежий Портфель без только что заведённого
+      // Кошелька честнее вчерашней суммы, — а в историю не идёт.
+      const outdated = outdatedSources();
+      await this.recordFailure(attempt.id, outdated);
+      return { attemptId: attempt.id, snapshot, stored: false, failures: outdated };
+    }
     return { attemptId: attempt.id, snapshot, stored: true, snapshotId, failures: [] };
+  }
+
+  /** Нынешняя отметка состава Источников — для съёмки, заведённой не порогом. */
+  private async currentMark(userId: string): Promise<SourcesMark> {
+    const owner = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { sourcesChangedAt: true },
+    });
+    return owner?.sourcesChangedAt ?? null;
   }
 
   private async recordFailure(attemptId: string, failures: AttemptFailure[]): Promise<void> {
@@ -159,9 +284,30 @@ export class SnapshotService {
 
   /**
    * Пишет Снимок целиком одной транзакцией. Наполовину записанный Снимок был
-   * бы неотличим от полного и врал бы суммой.
+   * бы неотличим от полного и врал бы суммой; исход Попытки проставляется
+   * здесь же, потому что Снимок без исхода — та же половина записи.
+   *
+   * Возвращает `undefined`, если состав Источников изменился, пока шла
+   * съёмка: такой Снимок в историю не идёт. Он полон, но собран по составу,
+   * которого уже нет, и потому не сравним с соседями по истории — планка та
+   * же, что у неполного (ADR-0011). Дороже всего это стоило бы при неудаче
+   * следующей Попытки: `GET /snapshots/latest` состав не сверяет вовсе,
+   * и Портфель без только что заведённого Кошелька так и висел бы как
+   * последнее известное состояние.
+   *
+   * Отметка перечитывается ВНУТРИ транзакции и с блокировкой строки
+   * владельца: правка состава пишет туда же (`markSourcesChanged`), поэтому
+   * блокировка выстраивает два события в очередь вместо гонки — иначе
+   * правка, зафиксированная между сверкой и вставкой, оставила бы негодный
+   * Снимок в истории молча. Цена — правка Списка ждёт записи Снимка;
+   * это одна вставка на десяток строк, и владелец её не заметит.
    */
-  private async persist(attemptId: string, userId: string, snapshot: Snapshot): Promise<string> {
+  private async persist(
+    attemptId: string,
+    userId: string,
+    snapshot: Snapshot,
+    mark: SourcesMark,
+  ): Promise<string | undefined> {
     const prices = new Map<string, { priceUsd: number; origin: string }>();
     for (const holding of snapshot.holdings) {
       if (holding.priceUsd === undefined) continue;
@@ -173,48 +319,92 @@ export class SnapshotService {
       });
     }
 
-    const created = await this.prisma.snapshot.create({
-      data: {
-        attemptId,
-        userId,
-        takenAt: snapshot.at,
-        totalUsd: snapshot.totalValueUsd,
-        holdings: {
-          createMany: {
-            data: snapshot.holdings.map((holding) => ({
-              sourceId: holding.sourceId,
-              sourceKind: holding.sourceKind,
-              address: holding.address ?? null,
-              account: holding.account ?? null,
-              // Размещение домен пока не проставляет: колонка ждёт чтения
-              // протоколов, а не заполняется догадкой.
-              placement: null,
-              assetKey: holding.asset.key,
-              symbol: holding.asset.symbol,
-              amount: toDecimalText(holding.amount, holding.asset.decimals),
-            })),
-          },
-        },
-        prices: {
-          createMany: {
-            data: [...prices].map(([assetKey, price]) => ({
-              assetKey,
-              priceUsd: price.priceUsd,
-              origin: price.origin,
-            })),
-          },
-        },
-      },
-      select: { id: true },
-    });
+    return this.prisma.$transaction(async (tx) => {
+      // Голый SQL здесь ради одного слова — `FOR UPDATE`: у Prisma способа
+      // взять строку под блокировку нет, а без неё сверка остаётся гонкой.
+      const locked = await tx.$queryRaw<Array<{ sources_changed_at: Date | null }>>`
+        SELECT sources_changed_at FROM users WHERE id = ${userId} FOR UPDATE
+      `;
+      // Владельца не стало, пока шла съёмка, — Снимку принадлежать некому,
+      // и вставка всё равно упала бы на внешнем ключе. Отметка та же —
+      // значит, состав тот же, и Снимок идёт в историю.
+      const owner = locked[0];
+      if (owner === undefined || !sameMark(owner.sources_changed_at, mark)) return undefined;
 
-    await this.prisma.attempt.update({
-      where: { id: attemptId },
-      data: { finishedAt: new Date(), outcome: "snapshot" },
+      const created = await tx.snapshot.create({
+        data: {
+          attemptId,
+          userId,
+          takenAt: snapshot.at,
+          totalUsd: snapshot.totalValueUsd,
+          holdings: {
+            createMany: {
+              data: snapshot.holdings.map((holding) => ({
+                sourceId: holding.sourceId,
+                sourceKind: holding.sourceKind,
+                address: holding.address ?? null,
+                account: holding.account ?? null,
+                // Размещение домен пока не проставляет: колонка ждёт чтения
+                // протоколов, а не заполняется догадкой.
+                placement: null,
+                assetKey: holding.asset.key,
+                symbol: holding.asset.symbol,
+                amount: toDecimalText(holding.amount, holding.asset.decimals),
+              })),
+            },
+          },
+          prices: {
+            createMany: {
+              data: [...prices].map(([assetKey, price]) => ({
+                assetKey,
+                priceUsd: price.priceUsd,
+                origin: price.origin,
+              })),
+            },
+          },
+        },
+        select: { id: true },
+      });
+
+      await tx.attempt.update({
+        where: { id: attemptId },
+        data: { finishedAt: new Date(), outcome: "snapshot" },
+      });
+      return created.id;
     });
-    return created.id;
   }
 }
+
+/** Причина такой Попытки одной строкой — она же попадает в журнал. */
+const SOURCES_CHANGED = "состав Источников изменился, пока шла съёмка";
+
+/**
+ * Разбор Попытки, чей Снимок собран по составу, которого уже нет.
+ *
+ * Одной записью, а не поимённым перечислением: назвать, ЧТО именно
+ * изменилось, нечем — состав сверяется отметкой целиком, а хранить прежний
+ * состав ради этой строки значило бы завести вторую историю рядом
+ * с настоящей.
+ */
+const outdatedSources = (): AttemptFailure[] => [
+  {
+    kind: "composition",
+    subject: "Источники",
+    reason: `${SOURCES_CHANGED}: Снимок собран по составу, которого уже нет, и с соседями по истории не сравним`,
+  },
+];
+
+/**
+ * Один ли состав описывают две отметки. Сравниваются ЗНАЧЕНИЯ, а не порядок
+ * во времени: «раньше — позже» отвечало бы на вопрос про часы, а спрашивают
+ * про состав. Отметка двигается только вперёд и только правкой, поэтому
+ * равенство значений и означает «между этими двумя чтениями правок не было».
+ *
+ * `null` равен только `null`: правок не было — это такое же состояние
+ * состава, как и всякое другое.
+ */
+const sameMark = (left: SourcesMark, right: SourcesMark): boolean =>
+  (left?.getTime() ?? null) === (right?.getTime() ?? null);
 
 /**
  * Планка Полноты. Снимок годится в историю, если ответили все Источники
@@ -262,16 +452,26 @@ function oversizedAssets(snapshot: Snapshot): string[] {
   ];
 }
 
+/**
+ * Причина Попытки одной строкой — то, что читают в журнале первым.
+ *
+ * Названы все виды разбора, а не только два: причина, которой в этом списке
+ * нет, оставляет `reason` пустым, и дыра в истории оказывается без
+ * объяснения — ровно того, ради чего журнал и заведён.
+ */
 function summarize(failures: AttemptFailure[]): string {
-  const sources = failures.filter((failure) => failure.kind === "source");
-  const prices = failures.filter((failure) => failure.kind === "price");
   const parts: string[] = [];
-  if (sources.length > 0) {
-    parts.push(`не ответили Источники: ${sources.map((failure) => failure.subject).join(", ")}`);
-  }
-  if (prices.length > 0) {
-    parts.push(`не ответил источник цен: ${prices.map((failure) => failure.subject).join(", ")}`);
-  }
+  const named = (kind: AttemptFailure["kind"], prefix: string): void => {
+    const picked = failures.filter((failure) => failure.kind === kind);
+    if (picked.length > 0) {
+      parts.push(`${prefix}: ${picked.map((failure) => failure.subject).join(", ")}`);
+    }
+  };
+
+  named("source", "не ответили Источники");
+  named("price", "не ответил источник цен");
+  named("asset", "масштаб не влезает в историю у Активов");
+  if (failures.some((failure) => failure.kind === "composition")) parts.push(SOURCES_CHANGED);
   return parts.join("; ");
 }
 

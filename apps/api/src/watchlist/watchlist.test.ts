@@ -287,6 +287,69 @@ describe("Список отслеживания", () => {
     });
   });
 
+  describe("время правки состава", () => {
+    /** Когда СОСТАВ читаемого менялся в последний раз. Пусто — не менялся вовсе. */
+    const changedAt = async (): Promise<Date | null> =>
+      (await prisma.user.findUniqueOrThrow({ where: { id: ownerId } })).sourcesChangedAt;
+
+    it("у нетронутого Списка его нет вовсе", async () => {
+      // Не «эпоха» и не время заведения владельца: правок не было, и порог
+      // свежести решает один.
+      expect(await changedAt()).toBeNull();
+    });
+
+    /**
+     * Отодвигает время правки на минуту назад и говорит, вернула ли его
+     * правка обратно. Сравнивать два подряд идущих вызова напрямую нельзя:
+     * обе правки могут уложиться в одну миллисекунду, и верный код выглядел
+     * бы сломанным через раз.
+     */
+    async function moves(change: () => Promise<unknown>): Promise<boolean> {
+      const before = new Date(Date.now() - 60_000);
+      await prisma.user.update({
+        where: { id: ownerId },
+        data: { sourcesChangedAt: before },
+      });
+      await change();
+      const after = await changedAt();
+      return after !== null && after.getTime() > before.getTime();
+    }
+
+    it("двигается добавлением, удалением, переключением перп-декса и импортом", async () => {
+      const created = await add({ family: "evm", address: EVM });
+      const { id } = created.body as WatchlistItem;
+
+      expect(await moves(() => add({ family: "tron", address: TRON }))).toBe(true);
+      expect(await moves(() => watchlist.setPerpDex(ownerId, "hyperliquid", true))).toBe(true);
+      expect(await moves(() => drop(id))).toBe(true);
+      expect(
+        await moves(() =>
+          importAll({
+            entries: [{ family: "bitcoin", address: BITCOIN }],
+            perpDexes: { hyperliquid: false, lighter: false },
+          }),
+        ),
+      ).toBe(true);
+    });
+
+    it("переименованием Кошелька не двигается", async () => {
+      const created = await add({ family: "evm", address: EVM, wallet: "холодный" });
+      const { id } = created.body as WatchlistItem;
+
+      // Ярлык подставляется при чтении: состав тот же, и снятый Снимок
+      // остался верным — пересъёмка вернула бы ровно те же числа.
+      expect(await moves(() => rename(id, { wallet: "торговый" }))).toBe(false);
+    });
+
+    it("отвергнутая правка его не двигает", async () => {
+      await add({ family: "evm", address: EVM });
+
+      // Список не изменился — и Снимок, снятый по нему, остался свежим.
+      expect(await moves(() => add({ family: "evm", address: EVM }).expect(409))).toBe(false);
+      expect(await moves(() => drop("нет-такой-строки").expect(404))).toBe(false);
+    });
+  });
+
   describe("перп-дексы", () => {
     it("включаются и выключаются", async () => {
       await watchlist.setPerpDex(ownerId, "hyperliquid", true);

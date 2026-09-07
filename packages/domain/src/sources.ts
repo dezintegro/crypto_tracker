@@ -1,4 +1,5 @@
 import { decodeFunctionResult, encodeFunctionData, parseAbi } from "viem";
+import { bitcoin, runtimeAsset, sol, ton, trx, usdHolding } from "./assets";
 import { bybitKeySource } from "./bybit";
 import { tronAddressHex } from "./tronAddress";
 import { toMinorUnits, toMinorUnitsFromText } from "./decimal";
@@ -188,19 +189,6 @@ function evmSource(network: NetworkConfig, addresses: WatchedAddress[]): Source 
   };
 }
 
-/**
- * Нативная монета Bitcoin. Токенов в этой Сети нет, поэтому список Активов
- * к её Источнику не применяется: Актив здесь ровно один.
- */
-const bitcoin: Asset = {
-  key: "coin:bitcoin",
-  symbol: "BTC",
-  decimals: 8,
-  stable: false,
-  base: "BTC",
-  price: { kind: "coin", id: "bitcoin" },
-};
-
 /** Суммы полученного и потраченного, как их отдаёт blockstream. */
 type TxoStats = { funded_txo_sum?: unknown; spent_txo_sum?: unknown };
 
@@ -280,21 +268,6 @@ function bitcoinSource(addresses: WatchedAddress[]): Source {
 // ─────────── Tron ───────────
 
 const TRONGRID = "https://api.trongrid.io";
-
-/**
- * Нативная монета Tron. Знаков шесть, а не восемнадцать «как у EVM-нативок»
- * и не восемь «как у BTC»: минимальная единица называется сун, и сверка
- * с независимым обозревателем на одном Адресе это подтверждает. Обе привычные
- * ошибки тихие — количество просто уезжает на порядки, и никто не падает.
- */
-const trx: Asset = {
-  key: "coin:tron",
-  symbol: "TRX",
-  decimals: 6,
-  stable: false,
-  base: "TRX",
-  price: { kind: "coin", id: "tron" },
-};
 
 /**
  * Ритм запросов к TronGrid. Без ключа сервер отдаёт ровно один запрос
@@ -600,25 +573,6 @@ const SOLANA_RPC = "https://solana-rpc.publicnode.com";
  */
 const SOLANA_MAX_ACCOUNTS = 10;
 
-/**
- * Нативная монета Solana. Знаков девять, а не восемнадцать «как у EVM-нативок»
- * и не шесть «как у USDC»: минимальная единица называется лампорт. Обе привычные
- * ошибки тихие — количество просто уезжает на порядки, и никто не падает.
- *
- * Читается только остаток самого аккаунта. Делегированный SOL лежит
- * в отдельных stake-аккаунтах, найти которые без индексирующих методов нельзя
- * (getProgramAccounts публичный узел блокирует так же, как перечисление
- * токен-аккаунтов), — если у владельца есть стейк, эта часть в сумму не войдёт.
- */
-const sol: Asset = {
-  key: "coin:solana",
-  symbol: "SOL",
-  decimals: 9,
-  stable: false,
-  base: "SOL",
-  price: { kind: "coin", id: "solana" },
-};
-
 type SolanaCall = { method: string; params: unknown[] };
 
 type SolanaResponse = { id?: unknown; result?: unknown; error?: { message?: unknown } };
@@ -810,6 +764,11 @@ function solanaTokenAmount(
  * с нативным остатком значило бы добавить фантомный SOL пропорционально числу
  * Активов в списке.
  *
+ * Читается только остаток самого аккаунта. Делегированный SOL лежит
+ * в отдельных stake-аккаунтах, найти которые без индексирующих методов нельзя
+ * (getProgramAccounts публичный узел блокирует так же, как перечисление
+ * токен-аккаунтов), — если у владельца есть стейк, эта часть в сумму не войдёт.
+ *
  * Источник один на Сеть и читает все её Адреса: нативные остатки всех Адресов
  * едут одним батчем вместе с первой десяткой токен-аккаунтов, поэтому число
  * запросов растёт не с числом Адресов, а с числом токен-аккаунтов.
@@ -904,26 +863,6 @@ const TONCENTER = "https://toncenter.com/api/v3";
  * на весь Источник дешевле, чем разбор двух разных путей.
  */
 const TON_MIN_INTERVAL_MS = 1100;
-
-/**
- * Нативная монета TON. Знаков девять, а не шесть «как у USDT на TON» и не
- * восемнадцать «как у EVM-нативок»: минимальная единица называется нанотон.
- * Подтверждено не памятью, а живым чейном: к стандартному переводу USDT
- * прикреплено 49737464 минимальных единиц — при девяти знаках это 0,0497 TON,
- * канонический forward-amount, а при шести получилось бы 49,7 TON на каждый
- * перевод. Обе привычные ошибки тихие: количество просто уезжает на порядки.
- *
- * Идентификатор цены — the-open-network, и он взят не по symbol: у CoinGecko
- * symbol этой монеты «gram», а идентификатора «toncoin» не существует вовсе.
- */
-const ton: Asset = {
-  key: "coin:the-open-network",
-  symbol: "TON",
-  decimals: 9,
-  stable: false,
-  base: "TON",
-  price: { kind: "coin", id: "the-open-network" },
-};
 
 type TonAccountState = { address?: unknown; balance?: unknown };
 
@@ -1155,19 +1094,6 @@ async function tonJettonAmounts(
 }
 
 /**
- * Сумма, вписанная руками, выражена сразу в Базовой валюте: минимальная
- * единица — цент, цена известна без запроса и равна единице. Ключ агрегации
- * общий на весь доллар — два ручных остатка в Снимке сложатся, а не разъедутся.
- */
-const usdHolding: Asset = {
-  key: "usd",
-  symbol: "USD",
-  decimals: 2,
-  stable: true,
-  price: { kind: "fixed", priceUsd: 1 },
-};
-
-/**
  * Средства владельца в TON: нативный TON плюс jetton-Активы фиксированного
  * списка (ADR-0002).
  *
@@ -1276,17 +1202,6 @@ function bybitSource(holdingUsd: number): Source {
 }
 
 /**
- * Активы, объявленные привязанными к доллару. В Сетях эту привязку объявляет
- * конфигурация, но состав спота перп-декса заранее не известен: он приходит
- * ответом, а не списком, поэтому объявление живёт здесь. Это по-прежнему
- * заявленное назначение, а не наблюдаемое свойство цены.
- */
-/**
- * Стабильность — заявленное назначение, задаваемое владельцем в конфигурации
- * (CONTEXT.md, «Стабильный актив»), а не догадка по symbol. Символы не уникальны:
- * в этом же файле мы отказались угадывать по ним идентификатор цены.
- */
-/**
  * Нулевой остаток не должен требовать описания Актива: записи про деньги,
  * которых нет, встречаются при рассинхроне списков, и ронять из-за них
  * весь Источник значит потерять реальные Холдинги владельца.
@@ -1295,64 +1210,9 @@ function isZeroText(value: unknown): boolean {
   return typeof value !== "string" || value.trim() === "" || /^-?0*(\.0*)?$/.test(value.trim());
 }
 
-function isDeclaredStable(declared: string[], symbol: string): boolean {
-  return declared.includes(symbol);
-}
-
 // ─────────── Hyperliquid ───────────
 
 const HYPERLIQUID_INFO = "https://api.hyperliquid.xyz/info";
-
-/**
- * Идентификаторы монет CoinGecko для спотовых Активов Hyperliquid. Таблица
- * нужна потому, что symbol и идентификатор совпадают далеко не всегда,
- * а угаданный идентификатор — это молча подставленная чужая цена: у PURR
- * идентификатор purr-2, тогда как purr — другая монета, дешевле в тридцать
- * тысяч раз. Все значения проверены живыми запросами к CoinGecko.
- *
- * Актив, которого в таблице нет, оценивается по котировке самого
- * Hyperliquid — см. hyperliquidSpotPrices. Без пары к USDC он попадает
- * в Снимок с количеством и без стоимости: виден в unpricedAssets, и сумма
- * занижена явно.
- */
-const HYPERLIQUID_COIN_IDS: Record<string, string> = {
-  USDC: "usd-coin",
-  USDT0: "usdt0",
-  // Регистр входной: Hyperliquid называет Ethena USDe символом USDE.
-  // Актив живёт в споте под индексом 235; строки не было, хотя обе соседние
-  // таблицы про то же семейство его знают, — Актив уходил без цены.
-  USDE: "ethena-usde",
-  USDH: "usdh-2",
-  HYPE: "hyperliquid",
-  PURR: "purr-2",
-  UBTC: "unit-bitcoin",
-  UETH: "unit-ethereum",
-  USOL: "unit-solana",
-};
-
-/**
- * Базовые активы для Активов перп-дексов: одна единица записи слева равна
- * одной единице записи справа (см. Asset.base). Нужна затем, чтобы USDC
- * на Hyperliquid и Lighter встал в одну строку разреза с он-чейновым USDC,
- * а USDT0 — с USDT: без объявления перп-дексная запись отвалилась бы
- * в собственную строку, хотя это тот же номинал.
- *
- * Регистр значащий, как и в stableSymbols: Hyperliquid называет Ethena USDe
- * символом USDE, и справа стоит именно справочный символ, а не входной.
- *
- * Таблица намеренно неполная. Актива, которого здесь нет, Базовый актив
- * не получает и остаётся собственной строкой — ровно так, как было до
- * появления группировки. Записать сюда UBTC, UETH и USOL можно будет только
- * после живой сверки обеспечения Unit: догадка «U — значит один к одному»
- * тихо сложила бы в одну строку разные деньги.
- */
-const PERP_BASE_ASSETS: Record<string, string> = {
-  USDC: "USDC",
-  USDT: "USDT",
-  USDT0: "USDT",
-  USDE: "USDe",
-  USDH: "USDH",
-};
 
 /** Спотовый остаток, как его отдаёт Hyperliquid. */
 type HyperliquidBalance = { coin?: unknown; token?: unknown; total?: unknown };
@@ -1506,16 +1366,11 @@ async function hyperliquidCollateral(
     throw new Error(`Hyperliquid не отдал описание Актива обеспечения с индексом ${index}`);
   }
 
-  const coinId = HYPERLIQUID_COIN_IDS[token.name];
-  const base = PERP_BASE_ASSETS[token.name];
-  return {
-    key: `hyperliquid:perp:${token.name}`,
-    symbol: token.name,
-    decimals: token.decimals,
-    stable: isDeclaredStable(stableSymbols, token.name),
-    ...(base === undefined ? {} : { base }),
-    price: coinId === undefined ? { kind: "unknown" } : { kind: "coin", id: coinId },
-  };
+  // Толкуется тем же правилом, что и спотовая запись: ключ несёт Источник,
+  // а стабильность, Базовый актив и котировка ставятся по символу.
+  // Котировки самой площадки у обеспечения нет — спрашивать её негде,
+  // и без справочного идентификатора счёт честно виден без стоимости.
+  return runtimeAsset(`hyperliquid:perp:${token.name}`, token.name, token.decimals, stableSymbols);
 }
 
 /**
@@ -1616,11 +1471,13 @@ function hyperliquidSource(addresses: WatchedAddress[], stableSymbols: string[])
             throw new Error(`Hyperliquid не отдал weiDecimals Актива ${coin}`);
           }
 
-          const coinId = HYPERLIQUID_COIN_IDS[coin];
-          let price: PriceRef = { kind: "unknown" };
-          if (coinId !== undefined) {
-            price = { kind: "coin", id: coinId };
-          } else {
+          // Стабильность, Базовый актив и котировка ставятся тем же правилом,
+          // которым спотовый Актив перп-декса ВОССТАНАВЛИВАЕТСЯ при чтении
+          // истории (см. runtimeAsset): своё правило здесь означало бы, что
+          // свежий Снимок и он же, поднятый из базы, — два разных Портфеля.
+          const asset = runtimeAsset(`hyperliquid:${coin}`, coin, decimals, stableSymbols);
+          let price = asset.price;
+          if (price.kind === "unknown") {
             // Неудача с котировками — не отказ Источника: остатки прочитаны,
             // а Актив без цены виден в unpricedAssets, как и при отказе
             // источника цен.
@@ -1635,16 +1492,8 @@ function hyperliquidSource(addresses: WatchedAddress[], stableSymbols: string[])
             }
           }
 
-          const base = PERP_BASE_ASSETS[coin];
           readings.push({
-            asset: {
-              key: `hyperliquid:${coin}`,
-              symbol: coin,
-              decimals,
-              stable: isDeclaredStable(stableSymbols, coin),
-              ...(base === undefined ? {} : { base }),
-              price,
-            },
+            asset: { ...asset, price },
             // total приходит в человеческих единицах, а не в минимальных.
             amount: toMinorUnitsFromText(total, decimals),
             address,
@@ -1854,18 +1703,14 @@ function lighterSource(addresses: WatchedAddress[], stableSymbols: string[]): So
             continue;
           }
           const detail = known.get(id)!;
-          const base = PERP_BASE_ASSETS[detail.symbol];
+          // Ключ несёт Источник: число знаков одного и того же Актива
+          // на Lighter и в Сетях разное, складывать bigint напрямую нельзя.
+          // Толкование — общее правило рантайм-Активов, а котировку Lighter
+          // отдаёт вместе с остатком, поэтому она ставится поверх.
+          const key = `lighter:${detail.symbol}`;
+          const asset = runtimeAsset(key, detail.symbol, detail.decimals, stableSymbols);
           readings.push({
-            asset: {
-              // Ключ несёт Источник: число знаков одного и того же Актива
-              // на Lighter и в Сетях разное, складывать bigint напрямую нельзя.
-              key: `lighter:${detail.symbol}`,
-              symbol: detail.symbol,
-              decimals: detail.decimals,
-              stable: isDeclaredStable(stableSymbols, detail.symbol),
-              ...(base === undefined ? {} : { base }),
-              price: detail.price,
-            },
+            asset: { ...asset, price: detail.price },
             amount,
             address: entry.address,
             wallet: entry.wallet,

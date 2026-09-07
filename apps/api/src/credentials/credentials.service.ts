@@ -1,6 +1,7 @@
 import { BadRequestException, Injectable } from "@nestjs/common";
 import { PrismaService } from "../prisma/prisma.service";
 import { BybitClient, type BybitApiKeyInfo } from "../bybit/bybit.client";
+import { markSourcesChanged } from "../watchlist/watchlist.service";
 import { CredentialsCrypto } from "./credentials.crypto";
 
 /** Пока единственная площадка. */
@@ -47,10 +48,23 @@ export class CredentialsService {
 
     const keyCipher = this.crypto.encrypt(input.key);
     const secretCipher = this.crypto.encrypt(input.secret);
-    await this.prisma.apiCredential.upsert({
-      where: { userId_exchange: { userId, exchange: EXCHANGE } },
-      create: { userId, exchange: EXCHANGE, keyCipher, secretCipher },
-      update: { keyCipher, secretCipher },
+    await this.prisma.$transaction(async (tx) => {
+      await tx.apiCredential.upsert({
+        where: { userId_exchange: { userId, exchange: EXCHANGE } },
+        create: { userId, exchange: EXCHANGE, keyCipher, secretCipher },
+        update: { keyCipher, secretCipher },
+      });
+      // Подключённый ключ ДОБАВЛЯЕТ Источник: без него биржи нет в обходе
+      // вовсе (`PortfolioConfigService.forUser`). Не отметить правку значило
+      // бы показывать владельцу целый порог свежести Портфель без биржи,
+      // которую он только что подключил. Отметка идёт в одной транзакции
+      // с самой записью — порознь неудачная вторая оставила бы Снимок
+      // «свежим» при уже изменившемся составе.
+      //
+      // Замена ключа на другой состав формально не меняет, но отличить это
+      // стоило бы лишнего чтения: цена ошибки в эту сторону — один лишний
+      // Снимок, в другую — Портфель без Источника.
+      await markSourcesChanged(tx, userId);
     });
   }
 

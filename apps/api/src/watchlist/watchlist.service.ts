@@ -66,25 +66,28 @@ export class WatchlistService {
    */
   async add(userId: string, input: AddInput): Promise<WatchlistItem> {
     const prepared = prepare(input);
-    const known = await byIdentity(this.prisma, userId, prepared.family, prepared.address);
 
-    if (known !== undefined && known.deletedAt === null) {
-      throw new WatchlistRejected(
-        "conflict",
-        known.address === prepared.address
-          ? "Этот Адрес уже в Списке"
-          : `Этот Адрес уже в Списке — записан как ${known.address}`,
-        prepared.address,
-      );
-    }
+    return this.prisma.$transaction(async (tx) => {
+      const known = await byIdentity(tx, userId, prepared.family, prepared.address);
 
-    const data = written(prepared);
-    if (known !== undefined) {
-      return item(await this.prisma.watchedAddress.update({ where: { id: known.id }, data }));
-    }
-    return item(
-      await this.prisma.watchedAddress.create({ data: { userId, family: prepared.family, ...data } }),
-    );
+      if (known !== undefined && known.deletedAt === null) {
+        throw new WatchlistRejected(
+          "conflict",
+          known.address === prepared.address
+            ? "Этот Адрес уже в Списке"
+            : `Этот Адрес уже в Списке — записан как ${known.address}`,
+          prepared.address,
+        );
+      }
+
+      const data = written(prepared);
+      const row =
+        known === undefined
+          ? await tx.watchedAddress.create({ data: { userId, family: prepared.family, ...data } })
+          : await tx.watchedAddress.update({ where: { id: known.id }, data });
+      await markSourcesChanged(tx, userId);
+      return item(row);
+    });
   }
 
   /**
@@ -104,24 +107,37 @@ export class WatchlistService {
 
   /** Удаление мягкое: строка остаётся, из Списка и из опроса выпадает. */
   async remove(userId: string, id: string): Promise<void> {
-    const changed = await this.prisma.watchedAddress.updateMany({
-      where: { id, userId, deletedAt: null },
-      data: { deletedAt: new Date() },
+    await this.prisma.$transaction(async (tx) => {
+      const changed = await tx.watchedAddress.updateMany({
+        where: { id, userId, deletedAt: null },
+        data: { deletedAt: new Date() },
+      });
+      // Отказ бросается ВНУТРИ транзакции: снаружи он оставил бы после себя
+      // передвинутое время правки — Список не изменился, а Снимок стал бы
+      // несвежим.
+      if (changed.count === 0) throw missing();
+      await markSourcesChanged(tx, userId);
     });
-    if (changed.count === 0) throw missing();
   }
 
   async setPerpDex(userId: string, dex: PerpDex, enabled: boolean): Promise<void> {
-    if (!enabled) {
-      await this.prisma.enabledPerpDex.deleteMany({ where: { userId, dex } });
-      return;
-    }
-    // Включённый перп-декс — это наличие строки, а не значение в ней:
-    // выключенный и никогда не включавшийся — одно и то же состояние.
-    await this.prisma.enabledPerpDex.upsert({
-      where: { userId_dex: { userId, dex } },
-      create: { userId, dex },
-      update: {},
+    await this.prisma.$transaction(async (tx) => {
+      if (enabled) {
+        // Включённый перп-декс — это наличие строки, а не значение в ней:
+        // выключенный и никогда не включавшийся — одно и то же состояние.
+        await tx.enabledPerpDex.upsert({
+          where: { userId_dex: { userId, dex } },
+          create: { userId, dex },
+          update: {},
+        });
+      } else {
+        await tx.enabledPerpDex.deleteMany({ where: { userId, dex } });
+      }
+      // Время двигается и когда переключатель поставили в то же положение.
+      // Отличить это стоило бы лишнего чтения на каждое переключение, а цена
+      // ошибки — один лишний Снимок, тогда как цена пропущенной правки —
+      // Портфель без только что включённого Источника.
+      await markSourcesChanged(tx, userId);
     });
   }
 
@@ -158,7 +174,9 @@ export class WatchlistService {
       // что и правда изменились. Транзакция здесь интерактивная, а её срок
       // ограничен: поездка на каждую из сотни Адресов упиралась бы в него
       // на неспешной базе, и владелец увидел бы отказ вместо импорта.
-      // Повторный импорт того же Списка при этом не делает ни одной записи.
+      // Повторный импорт того же Списка при этом не трогает ни одной строки
+      // Адресов — но отметку состава двигает всё равно, как и всякая правка
+      // (`markSourcesChanged` ниже): цена этому — один лишний Снимок.
       const added: Array<{ userId: string; family: string } & Written> = [];
       for (const entry of prepared) {
         const row = known.get(key(entry.family, entry.address));
@@ -188,6 +206,8 @@ export class WatchlistService {
       if (enabled.length > 0) {
         await tx.enabledPerpDex.createMany({ data: enabled.map((dex) => ({ userId, dex })) });
       }
+
+      await markSourcesChanged(tx, userId);
     });
 
     return this.list(userId);
@@ -206,6 +226,30 @@ export class WatchlistService {
  */
 const missing = (): WatchlistRejected =>
   new WatchlistRejected("missing", "Такого Адреса в Списке нет");
+
+/**
+ * Отмечает, что СОСТАВ читаемого изменился: с этого момента прежние Снимки
+ * несвежие, каким бы ни был порог свежести (`SnapshotService.takeIfStale`).
+ *
+ * Живёт здесь, потому что Список правится здесь, но принадлежит не только
+ * Списку: подключённый ключ площадки добавляет Источник ровно так же, как
+ * заведённый Адрес, и зовёт эту же функцию (`CredentialsService.save`).
+ * Вторая копия отметки означала бы два места, которые рано или поздно
+ * разойдутся в том, что считается правкой состава.
+ *
+ * Зовётся в одной транзакции с самой правкой. Порознь неудачная вторая
+ * запись оставила бы Снимок «свежим» при уже изменившемся составе — и молча,
+ * до следующей правки.
+ *
+ * Переименование Кошелька сюда не заходит: ярлык подставляется при чтении,
+ * состава не меняет, и пересъёмка вернула бы ровно те же числа.
+ */
+export const markSourcesChanged = async (
+  tx: Prisma.TransactionClient,
+  userId: string,
+): Promise<void> => {
+  await tx.user.update({ where: { id: userId }, data: { sourcesChangedAt: new Date() } });
+};
 
 function prepare(input: AddInput): Prepared {
   const check = checkAddress(input.family, input.address);

@@ -103,6 +103,42 @@ describe("хранение ключа Bybit", () => {
     expect((await service.read(userId))?.key).toBe("второй");
   });
 
+  describe("время правки состава", () => {
+    /**
+     * Отодвигает время правки на минуту назад и говорит, вернула ли его
+     * правка обратно. Сравнивать два подряд идущих вызова напрямую нельзя:
+     * оба могут уложиться в одну миллисекунду, и верный код выглядел бы
+     * сломанным через раз.
+     */
+    async function moves(change: () => Promise<unknown>): Promise<boolean> {
+      const before = new Date(Date.now() - 60_000);
+      await prisma.user.update({ where: { id: userId }, data: { sourcesChangedAt: before } });
+      await change().catch(() => undefined);
+      const after = (await prisma.user.findUniqueOrThrow({ where: { id: userId } }))
+        .sourcesChangedAt;
+      return after !== null && after.getTime() > before.getTime();
+    }
+
+    it("подключённый ключ двигает его: биржа появляется в обходе", async () => {
+      // Ключ ДОБАВЛЯЕТ Источник — без него биржи нет в обходе вовсе. Не
+      // отметить правку значило бы показывать владельцу целый порог свежести
+      // Портфель без только что подключённой биржи.
+      const service = serviceWith(prisma, READ_ONLY);
+      expect(await moves(() => service.save(userId, { key: "ключ", secret: "секрет" }))).toBe(true);
+    });
+
+    it("отвергнутый ключ его не двигает", async () => {
+      const withdraw = envelope({
+        retCode: 0,
+        retMsg: "OK",
+        result: { readOnly: 1, permissions: { Wallet: ["Withdraw"] } },
+      });
+      // Состав не изменился — и Снимок, снятый по нему, остался свежим.
+      const service = serviceWith(prisma, withdraw);
+      expect(await moves(() => service.save(userId, { key: "k", secret: "s" }))).toBe(false);
+    });
+  });
+
   it("describe отдаёт факт наличия и права, но не секрет", async () => {
     const service = serviceWith(prisma, READ_ONLY);
     expect(await service.describe(userId)).toEqual({ present: false });
