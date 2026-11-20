@@ -12,11 +12,11 @@ import {
   mergeWatchlists,
   removeAddress,
   setPerp,
-  setPerpDex,
   setWallet,
 } from "@crypto-tracker/domain/watchlist";
 import { SOURCE_TITLES } from "@crypto-tracker/domain/sources";
 import { PERP_DEX_IDS } from "@crypto-tracker/domain/types";
+import { config } from "./config";
 import type { Family, WatchedEntry, Watchlist } from "@crypto-tracker/domain/watchlist";
 import {
   canSend,
@@ -113,8 +113,7 @@ export function AddressesPage({
 
       <section className="panel wide">
         <h2>Перп-дексы</h2>
-        <p className="hint">Читаются по EVM-Адресам и без ключей</p>
-        <PerpDexes list={list} onChange={onChange} />
+        <PerpDexes list={list} />
       </section>
 
       <Entries list={list} onChange={onChange} />
@@ -282,7 +281,7 @@ function Backup({ list, onChange }: { list: Watchlist; onChange: (list: Watchlis
               setReport(undefined);
               setFailed(false);
             }}
-            placeholder={'{"entries":[…],"perpDexes":{…}}'}
+            placeholder={'{"entries":[…]}'}
           />
         </label>
         <button type="button" onClick={restore} disabled={draft.trim() === ""}>
@@ -391,40 +390,33 @@ function Handover({
   );
 }
 
-function PerpDexes({ list, onChange }: { list: Watchlist; onChange: (list: Watchlist) => void }) {
+/**
+ * Перп-дексы включены всегда, как Сети: галочек нет, набор площадок —
+ * из справочника (файл может выключить отдельную). Список решает только,
+ * по каким EVM-Адресам их спрашивать.
+ */
+function PerpDexes({ list }: { list: Watchlist }) {
   const marked = list.entries.filter((entry) => entry.family === "evm" && entry.perp === true);
   const evmCount = list.entries.filter((entry) => entry.family === "evm").length;
-  const enabled = PERP_DEX_IDS.some((dex) => list.perpDexes[dex]);
+  const titles = PERP_DEX_IDS.filter((dex) => config.perpDexes?.[dex] === true).map(
+    (dex) => SOURCE_TITLES[dex],
+  );
 
   return (
     <>
-      <ul className="rows switches">
-        {PERP_DEX_IDS.map((dex) => (
-          <li key={dex}>
-            <label>
-              <input
-                type="checkbox"
-                checked={list.perpDexes[dex]}
-                onChange={(event) => onChange(setPerpDex(list, dex, event.target.checked))}
-              />
-              <span>{SOURCE_TITLES[dex]}</span>
-            </label>
-          </li>
-        ))}
-      </ul>
-
-      {enabled && (
+      <p className="hint">
+        {titles.length === 0
+          ? "Все перп-дексы выключены в файле конфигурации."
+          : `${titles.join(", ")} — читаются по EVM-Адресам и без ключей.`}
+      </p>
+      {titles.length > 0 && (
         <p className="hint">
-          {marked.length > 0
-            ? `Спрашиваются по отмеченным Адресам: ${marked.length} из ${evmCount}.`
-            : `Ни один Адрес не отмечен — спрашиваются все EVM-Адреса (${evmCount}). ` +
-              `Счёт на перп-дексе обычно привязан к одному, и отметка экономит запросы.`}
-        </p>
-      )}
-      {enabled && evmCount === 0 && (
-        <p className="alert" role="alert">
-          Перп-декс включён, но ни одного EVM-Адреса в Списке нет: Источник попадёт в число
-          не ответивших.
+          {evmCount === 0
+            ? "EVM-Адресов в Списке нет — спрашивать не о ком."
+            : marked.length > 0
+              ? `Спрашиваются по отмеченным Адресам: ${marked.length} из ${evmCount}.`
+              : `Ни один Адрес не отмечен — спрашиваются все EVM-Адреса (${evmCount}). ` +
+                `Счёт на перп-дексе обычно привязан к одному, и отметка экономит запросы.`}
         </p>
       )}
     </>
@@ -433,7 +425,7 @@ function PerpDexes({ list, onChange }: { list: Watchlist; onChange: (list: Watch
 
 /** Что отслеживается сейчас — по семействам, в порядке заведения. */
 function Entries({ list, onChange }: { list: Watchlist; onChange: (list: Watchlist) => void }) {
-  const perpEnabled = PERP_DEX_IDS.some((dex) => list.perpDexes[dex]);
+  const perpEnabled = PERP_DEX_IDS.some((dex) => config.perpDexes?.[dex] === true);
 
   return (
     <>

@@ -1,5 +1,3 @@
-import { PERP_DEX_IDS } from "@crypto-tracker/domain/types";
-import type { PerpDexId } from "@crypto-tracker/domain/types";
 import type { Family, Watchlist } from "@crypto-tracker/domain/watchlist";
 
 /**
@@ -46,7 +44,9 @@ export type ImportEntry = {
 
 export type ImportBody = {
   entries: ImportEntry[];
-  perpDexes: Record<PerpDexId, boolean>;
+  // Флагов перп-дексов нет: площадки включены справочником, как Сети.
+  // Сервер принимает тело без perpDexes и читает его как «все выключены»,
+  // но эти флаги он тоже больше не применяет (portfolio-config.service).
 };
 
 /**
@@ -67,9 +67,6 @@ export function importBody(list: Watchlist): ImportBody {
         : { wallet: entry.wallet.trim() }),
       ...(entry.perp === undefined ? {} : { perp: entry.perp }),
     })),
-    perpDexes: Object.fromEntries(
-      PERP_DEX_IDS.map((dex) => [dex, list.perpDexes[dex]]),
-    ) as Record<PerpDexId, boolean>,
   };
 }
 

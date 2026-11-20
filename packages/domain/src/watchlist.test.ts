@@ -11,7 +11,6 @@ import {
   mergeWatchlists,
   relabel,
   removeAddress,
-  setPerpDex,
   setWallet,
   watchlistFromConfig,
 } from "./watchlist";
@@ -255,8 +254,8 @@ const baseConfig: Config = {
   stableSymbols: ["USDC"],
 };
 
-function listOf(entries: WatchedEntry[], perpDexes = EMPTY_WATCHLIST.perpDexes): Watchlist {
-  return { entries, perpDexes };
+function listOf(entries: WatchedEntry[]): Watchlist {
+  return { entries };
 }
 
 describe("applyWatchlist", () => {
@@ -298,22 +297,28 @@ describe("applyWatchlist", () => {
       { family: "evm", address: VITALIK },
       { family: "evm", address: "0x0000000000000000000000000000000000000001", perp: true },
     ];
-    const perpDexes = { hyperliquid: true, lighter: false, "lighter-rh": false };
-
-    expect(applyWatchlist(baseConfig, listOf(entries, perpDexes)).perpDexes?.addresses).toEqual([
+    expect(applyWatchlist(baseConfig, listOf(entries)).perpDexes?.addresses).toEqual([
       "0x0000000000000000000000000000000000000001",
     ]);
 
     const noMarks = entries.map(({ perp: _perp, ...entry }) => entry);
     expect(
-      applyWatchlist(baseConfig, listOf(noMarks, perpDexes)).perpDexes?.addresses,
+      applyWatchlist(baseConfig, listOf(noMarks)).perpDexes?.addresses,
     ).toBeUndefined();
   });
 
-  it("не включает перп-декс, которого нет в Списке", () => {
-    const applied = applyWatchlist(baseConfig, listOf([{ family: "evm", address: VITALIK }]));
-    expect(applied.perpDexes?.hyperliquid).toBe(false);
-    expect(listSources(applied).map((source) => source.id)).not.toContain("hyperliquid");
+  it("какие перп-дексы читать, решает техническая настройка, а не Список", () => {
+    // Перп-дексы — как Сети: Список говорит, по каким Адресам спрашивать,
+    // а набор площадок приходит из файла (по умолчанию — все).
+    const applied = applyWatchlist(
+      { ...baseConfig, perpDexes: { hyperliquid: true, lighter: false, "lighter-rh": true } },
+      listOf([{ family: "evm", address: VITALIK }]),
+    );
+    const ids = listSources(applied).map((source) => source.id);
+
+    expect(ids).toContain("hyperliquid");
+    expect(ids).toContain("lighter-rh");
+    expect(ids).not.toContain("lighter");
   });
 });
 
@@ -351,7 +356,8 @@ describe("watchlistFromConfig", () => {
       { family: "evm", address: VITALIK, wallet: "основной", perp: true },
       { family: "ton", address: "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs" },
     ]);
-    expect(seeded.perpDexes).toEqual({ hyperliquid: true, lighter: false, "lighter-rh": false });
+    // Набор площадок — техническая настройка: в Список он не переезжает.
+    expect(seeded).not.toHaveProperty("perpDexes");
   });
 
   it("подхватывает Адрес перп-декса, не объявленный среди EVM-Адресов", () => {
@@ -388,7 +394,6 @@ describe("хранение Списка", () => {
       { family: "evm", address: VITALIK, wallet: "основной", perp: true },
       { family: "ton", address: "EQCxE6mUtQJKFnGfaROTKOt1lZbDiiX1kCixRv7Nw2Id_sDs" },
     ],
-    { hyperliquid: true, lighter: false, "lighter-rh": false },
   );
 
   it("переживает запись и чтение без потерь", () => {
@@ -510,29 +515,30 @@ describe("mergeWatchlists", () => {
   });
 });
 
-describe("Lighter Robinhood в Списке", () => {
-  it("включается своим флагом, не трогая соседей", () => {
-    const list = setPerpDex(EMPTY_WATCHLIST, "lighter-rh", true);
-    expect(list.perpDexes).toEqual({ hyperliquid: false, lighter: false, "lighter-rh": true });
+describe("Список, сохранённый с галочками перп-дексов", () => {
+  // До того как перп-дексы стали читаться всегда, Список хранил их флаги.
+  // Такой Список открывается целиком, флаги просто больше ничего не значат.
+  const stored = JSON.stringify({
+    entries: [{ family: "evm", address: VITALIK, perp: true }],
+    perpDexes: { hyperliquid: false, lighter: true, "lighter-rh": false },
   });
 
-  it("старый Список без флага открывается с выключенным Lighter Robinhood", () => {
-    const decoded = decodeWatchlist('{"entries":[],"perpDexes":{"lighter":true}}');
-    expect(decoded?.list.perpDexes).toEqual({ hyperliquid: false, lighter: true, "lighter-rh": false });
+  it("читается без потерь Адресов", () => {
+    const decoded = decodeWatchlist(stored);
+    expect(decoded?.list).toEqual({ entries: [{ family: "evm", address: VITALIK, perp: true }] });
+    expect(decoded?.dropped).toEqual([]);
   });
 
-  it("флаг переживает сохранение и чтение", () => {
-    const list = setPerpDex(EMPTY_WATCHLIST, "lighter-rh", true);
-    expect(decodeWatchlist(encodeWatchlist(list))?.list.perpDexes["lighter-rh"]).toBe(true);
+  it("не выключает перп-декс, галочку которого когда-то сняли", () => {
+    const decoded = decodeWatchlist(stored)!;
+    const applied = applyWatchlist(
+      { ...baseConfig, perpDexes: { hyperliquid: true, lighter: true, "lighter-rh": true } },
+      decoded.list,
+    );
+    expect(listSources(applied).map((source) => source.id)).toContain("hyperliquid");
   });
 
-  it("зерно из конфигурации несёт флаг", () => {
-    const list = watchlistFromConfig({ evmAddresses: [], networks: [], perpDexes: { "lighter-rh": true } });
-    expect(list.perpDexes["lighter-rh"]).toBe(true);
-  });
-
-  it("доезжает до конфигурации Снимка", () => {
-    const list = setPerpDex(EMPTY_WATCHLIST, "lighter-rh", true);
-    expect(applyWatchlist({ evmAddresses: [], networks: [] }, list).perpDexes?.["lighter-rh"]).toBe(true);
+  it("сохраняется уже без флагов", () => {
+    expect(encodeWatchlist(decodeWatchlist(stored)!.list)).not.toContain("perpDexes");
   });
 });

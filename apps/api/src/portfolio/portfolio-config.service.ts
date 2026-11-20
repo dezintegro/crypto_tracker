@@ -55,7 +55,8 @@ export class PortfolioConfigService {
           ...(entry.wallet === undefined ? {} : { wallet: entry.wallet }),
           ...(entry.perp ? { perp: true } : {}),
         })),
-        perpDexes: view.perpDexes,
+        // Флаги перп-дексов из Списка больше не читаются: площадки
+        // включены справочником, как Сети (см. withReference).
       },
     );
 

@@ -620,8 +620,7 @@ button.danger {
   font-size: 13px;
 }
 
-.perp,
-.switches label {
+.perp {
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -643,14 +642,6 @@ button.danger {
 .tag.broken {
   border-color: var(--alert);
   color: var(--alert);
-}
-
-.switches li {
-  /* Не сетка .rows: в её первой колонке шириной в точку подпись переносилась
-     по словам («Lighter / Robinhood»). У переключателя колонок нет. */
-  display: block;
-  padding: 4px 0;
-  border: none;
 }
 
 .add .alert,

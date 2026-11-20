@@ -2,7 +2,6 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { buildSnapshot, createPriceCache } from "@crypto-tracker/domain/buildSnapshot";
 import { byAddress, byAsset, bySource, bySourceKind, byStability } from "@crypto-tracker/domain/slices";
 import type { AddressRow, StabilitySlice } from "@crypto-tracker/domain/slices";
-import { PERP_DEX_IDS } from "@crypto-tracker/domain/types";
 import type { Snapshot } from "@crypto-tracker/domain/types";
 import { applyWatchlist, relabel } from "@crypto-tracker/domain/watchlist";
 import type { Watchlist } from "@crypto-tracker/domain/watchlist";
@@ -56,13 +55,9 @@ function useRoute(): string {
  * правка не должна стоить похода в сеть.
  */
 function readingKey(list: Watchlist): string {
-  const addresses = list.entries
+  return list.entries
     .map((entry) => `${entry.family}:${entry.address}:${entry.perp === true ? "p" : ""}`)
     .join("|");
-  // Все флаги, а не перечень букв: забытый в нём декс не пересобирал бы Снимок
-  // при включении галочки.
-  const dexes = PERP_DEX_IDS.filter((dex) => list.perpDexes[dex]).join(",");
-  return `${addresses}#${dexes}`;
 }
 
 /** Сколько ждать после правки Списка, прежде чем идти в сеть за новым Снимком. */
