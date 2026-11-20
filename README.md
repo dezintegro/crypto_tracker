@@ -248,14 +248,20 @@ solanaAddresses: [{ address: "…", wallet: "основной" }],
 
 | Вид Источника | Источники |
 | --- | --- |
-| Он-чейн | Ethereum, Arbitrum One, Base, BNB Smart Chain, Polygon, Optimism, Abstract, HyperEVM, Solana, Tron, TON, Bitcoin |
-| Перп-декс | Hyperliquid, Lighter — спот и обеспечение, без открытых позиций |
+| Он-чейн | Ethereum, Arbitrum One, Base, BNB Smart Chain, Polygon, Optimism, Abstract, HyperEVM, Robinhood Chain, Solana, Tron, TON, Bitcoin |
+| Перп-декс | Hyperliquid, Lighter, Lighter Robinhood (перпы Robinhood Wallet, маржа в USDG) — спот и обеспечение, без открытых позиций |
 | Биржа | Bybit — по ключу на сервере: торговый счёт, кошелёк переводов, Earn, торговые боты, Launchpool, TradFi |
 
 Активы: нативная монета каждой Сети, её обёртка (WETH, WPOL, WBNB, WHYPE,
 WSOL), USDT, USDC, USDe и sUSDe — везде, где они проверены живым вызовом;
-из волатильных токенов — VSN на Ethereum, XROCK и STORM на TON. Плюс любые
-добавленные по адресу контракта. Как устроен список — разделом выше.
+из волатильных токенов — VSN на Ethereum, XROCK и STORM на TON. В Robinhood
+Chain — USDG и токены акций и фондов из списка залогов Lighter Robinhood
+(AAPL, NVDA, SPY, SGOV и другие). Плюс любые добавленные по адресу контракта.
+Как устроен список — разделом выше.
+
+Если в личной конфигурации переопределён `stableSymbols`, USDG — маржу
+Lighter Robinhood — нужно дописать туда руками, иначе он посчитается
+волатильным.
 
 ## Разрезы
 

@@ -646,6 +646,9 @@ button.danger {
 }
 
 .switches li {
+  /* Не сетка .rows: в её первой колонке шириной в точку подпись переносилась
+     по словам («Lighter / Robinhood»). У переключателя колонок нет. */
+  display: block;
   padding: 4px 0;
   border: none;
 }

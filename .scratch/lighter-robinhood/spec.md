@@ -1,6 +1,6 @@
 # Lighter Robinhood — второй деплой Lighter отдельным Источником
 
-**Status:** approved (2026-11-20)
+**Status:** done
 
 ## Зачем
 
