@@ -4,7 +4,8 @@ import { BECH32, BECH32M, decodeBech32, fromWords } from "./bech32";
 import { decodeSolanaAddress } from "./solanaAddress";
 import { tonRawAddress } from "./tonAddress";
 import { tronAddressHex } from "./tronAddress";
-import type { Config, Snapshot, WatchedAddress } from "./types";
+import { PERP_DEX_IDS } from "./types";
+import type { Config, PerpDexId, Snapshot, WatchedAddress } from "./types";
 
 /**
  * Список отслеживания — набор Адресов, которые владелец объявил своими
@@ -270,12 +271,24 @@ export type WatchedEntry = {
 
 export type Watchlist = {
   entries: WatchedEntry[];
-  perpDexes: { hyperliquid: boolean; lighter: boolean };
+  perpDexes: Record<PerpDexId, boolean>;
 };
+
+/**
+ * Флаги перп-дексов из чего угодно: всё, кроме явного true, — выключено.
+ * Старый Список, сохранённый до появления очередного декса, флага не несёт,
+ * и это значит «не включали», а не «нечитаемая запись».
+ */
+function perpDexFlags(source: Partial<Record<PerpDexId, unknown>> | undefined): Record<PerpDexId, boolean> {
+  return Object.fromEntries(PERP_DEX_IDS.map((dex) => [dex, source?.[dex] === true])) as Record<
+    PerpDexId,
+    boolean
+  >;
+}
 
 export const EMPTY_WATCHLIST: Watchlist = {
   entries: [],
-  perpDexes: { hyperliquid: false, lighter: false },
+  perpDexes: perpDexFlags(undefined),
 };
 
 export type Added = { ok: true; list: Watchlist } | { ok: false; reason: string };
@@ -379,7 +392,7 @@ export function setPerp(
 
 export function setPerpDex(
   list: Watchlist,
-  dex: "hyperliquid" | "lighter",
+  dex: PerpDexId,
   enabled: boolean,
 ): Watchlist {
   return { ...list, perpDexes: { ...list.perpDexes, [dex]: enabled } };
@@ -500,10 +513,7 @@ export function watchlistFromConfig(config: Config): Watchlist {
 
   return {
     entries,
-    perpDexes: {
-      hyperliquid: config.perpDexes?.hyperliquid === true,
-      lighter: config.perpDexes?.lighter === true,
-    },
+    perpDexes: perpDexFlags(config.perpDexes),
   };
 }
 
@@ -534,7 +544,7 @@ export function decodeWatchlist(raw: string): { list: Watchlist; dropped: string
     return undefined;
   }
 
-  const source = parsed as { entries: unknown[]; perpDexes?: { hyperliquid?: unknown; lighter?: unknown } };
+  const source = parsed as { entries: unknown[]; perpDexes?: Partial<Record<PerpDexId, unknown>> };
   const entries: WatchedEntry[] = [];
   const dropped: string[] = [];
 
@@ -556,10 +566,7 @@ export function decodeWatchlist(raw: string): { list: Watchlist; dropped: string
   return {
     list: {
       entries,
-      perpDexes: {
-        hyperliquid: source.perpDexes?.hyperliquid === true,
-        lighter: source.perpDexes?.lighter === true,
-      },
+      perpDexes: perpDexFlags(source.perpDexes),
     },
     dropped,
   };

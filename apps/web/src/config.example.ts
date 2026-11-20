@@ -135,6 +135,8 @@ export const config: PersonalConfig = {
   perpDexes: {
     hyperliquid: true,
     lighter: true,
+    // Lighter для Robinhood Chain — отдельная биржа со своим API и маржой в USDG.
+    "lighter-rh": false,
 
     /**
      * По каким EVM-Адресам спрашивать. Счёт на перп-дексе обычно привязан

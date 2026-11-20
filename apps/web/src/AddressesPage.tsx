@@ -15,6 +15,8 @@ import {
   setPerpDex,
   setWallet,
 } from "@crypto-tracker/domain/watchlist";
+import { SOURCE_TITLES } from "@crypto-tracker/domain/sources";
+import { PERP_DEX_IDS } from "@crypto-tracker/domain/types";
 import type { Family, WatchedEntry, Watchlist } from "@crypto-tracker/domain/watchlist";
 import {
   canSend,
@@ -392,12 +394,12 @@ function Handover({
 function PerpDexes({ list, onChange }: { list: Watchlist; onChange: (list: Watchlist) => void }) {
   const marked = list.entries.filter((entry) => entry.family === "evm" && entry.perp === true);
   const evmCount = list.entries.filter((entry) => entry.family === "evm").length;
-  const enabled = list.perpDexes.hyperliquid || list.perpDexes.lighter;
+  const enabled = PERP_DEX_IDS.some((dex) => list.perpDexes[dex]);
 
   return (
     <>
       <ul className="rows switches">
-        {(["hyperliquid", "lighter"] as const).map((dex) => (
+        {PERP_DEX_IDS.map((dex) => (
           <li key={dex}>
             <label>
               <input
@@ -405,7 +407,7 @@ function PerpDexes({ list, onChange }: { list: Watchlist; onChange: (list: Watch
                 checked={list.perpDexes[dex]}
                 onChange={(event) => onChange(setPerpDex(list, dex, event.target.checked))}
               />
-              <span>{dex === "hyperliquid" ? "Hyperliquid" : "Lighter"}</span>
+              <span>{SOURCE_TITLES[dex]}</span>
             </label>
           </li>
         ))}
@@ -431,7 +433,7 @@ function PerpDexes({ list, onChange }: { list: Watchlist; onChange: (list: Watch
 
 /** Что отслеживается сейчас — по семействам, в порядке заведения. */
 function Entries({ list, onChange }: { list: Watchlist; onChange: (list: Watchlist) => void }) {
-  const perpEnabled = list.perpDexes.hyperliquid || list.perpDexes.lighter;
+  const perpEnabled = PERP_DEX_IDS.some((dex) => list.perpDexes[dex]);
 
   return (
     <>

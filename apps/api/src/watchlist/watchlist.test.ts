@@ -217,8 +217,22 @@ describe("Список отслеживания", () => {
       expect(list.entries.map((entry) => entry.address).sort()).toEqual(
         [EVM, TRON, BITCOIN].sort(),
       );
-      expect(list.perpDexes).toEqual({ hyperliquid: true, lighter: false });
+      expect(list.perpDexes).toEqual({ hyperliquid: true, lighter: false, "lighter-rh": false });
       expect((await read()).entries).toHaveLength(3);
+    });
+
+    it("переносит флаг Lighter Robinhood", async () => {
+      const response = await importAll({
+        entries: [{ family: "evm", address: EVM }],
+        perpDexes: { hyperliquid: false, lighter: true, "lighter-rh": true },
+      });
+
+      expect(response.status).toBe(201);
+      expect((await read()).perpDexes).toEqual({
+        hyperliquid: false,
+        lighter: true,
+        "lighter-rh": true,
+      });
     });
 
     it("при одном негодном Адресе не применяет ничего", async () => {
@@ -290,13 +304,13 @@ describe("Список отслеживания", () => {
   describe("перп-дексы", () => {
     it("включаются и выключаются", async () => {
       await watchlist.setPerpDex(ownerId, "hyperliquid", true);
-      expect((await read()).perpDexes).toEqual({ hyperliquid: true, lighter: false });
+      expect((await read()).perpDexes).toEqual({ hyperliquid: true, lighter: false, "lighter-rh": false });
 
       await watchlist.setPerpDex(ownerId, "lighter", true);
-      expect((await read()).perpDexes).toEqual({ hyperliquid: true, lighter: true });
+      expect((await read()).perpDexes).toEqual({ hyperliquid: true, lighter: true, "lighter-rh": false });
 
       await watchlist.setPerpDex(ownerId, "hyperliquid", false);
-      expect((await read()).perpDexes).toEqual({ hyperliquid: false, lighter: true });
+      expect((await read()).perpDexes).toEqual({ hyperliquid: false, lighter: true, "lighter-rh": false });
     });
 
     it("повторное включение не заводит вторую строку", async () => {
@@ -309,7 +323,7 @@ describe("Список отслеживания", () => {
     it("пустой Список отслеживания перп-дексов не включает", async () => {
       expect(await watchlist.list(ownerId)).toEqual({
         entries: [],
-        perpDexes: { hyperliquid: false, lighter: false },
+        perpDexes: { hyperliquid: false, lighter: false, "lighter-rh": false },
       });
     });
   });

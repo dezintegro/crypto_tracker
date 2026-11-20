@@ -1,3 +1,4 @@
+import { PERP_DEX_IDS } from "@crypto-tracker/domain/types";
 import { FAMILIES, type Family } from "@crypto-tracker/domain/watchlist";
 import { WatchlistRejected } from "./watchlist.errors";
 
@@ -16,7 +17,7 @@ import { WatchlistRejected } from "./watchlist.errors";
  * без миграции, но читать его всё равно будет некому, пока его не научится
  * читать домен.
  */
-export const PERP_DEXES = ["hyperliquid", "lighter"] as const;
+export const PERP_DEXES = PERP_DEX_IDS;
 
 export type PerpDex = (typeof PERP_DEXES)[number];
 

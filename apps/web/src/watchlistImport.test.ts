@@ -18,7 +18,7 @@ const list: Watchlist = {
     { family: "bitcoin", address: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4" },
     { family: "ton", address: "EQAA", wallet: "   " },
   ],
-  perpDexes: { hyperliquid: true, lighter: false },
+  perpDexes: { hyperliquid: true, lighter: false, "lighter-rh": false },
 };
 
 describe("показывать ли кнопку переезда", () => {
@@ -50,14 +50,14 @@ describe("тело запроса", () => {
         { family: "bitcoin", address: "bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t4" },
         { family: "ton", address: "EQAA" },
       ],
-      perpDexes: { hyperliquid: true, lighter: false },
+      perpDexes: { hyperliquid: true, lighter: false, "lighter-rh": false },
     });
   });
 
   it("пустой Список — пустые записи, а не отсутствие поля", () => {
     expect(importBody(EMPTY_WATCHLIST)).toEqual({
       entries: [],
-      perpDexes: { hyperliquid: false, lighter: false },
+      perpDexes: { hyperliquid: false, lighter: false, "lighter-rh": false },
     });
   });
 });
@@ -190,5 +190,19 @@ describe("отметка о переезде переживает перезаг
     expect(decodeServerImport('{"at":"2026-09-05T12:00:00.000Z"}')).toBeUndefined();
     expect(decodeServerImport('{"at":"2026-09-05T12:00:00.000Z","count":-1}')).toBeUndefined();
     expect(decodeServerImport('{"at":"2026-09-05T12:00:00.000Z","count":"7"}')).toBeUndefined();
+  });
+});
+
+describe("Lighter Robinhood в теле импорта", () => {
+  it("флаг уезжает на сервер вместе с остальными", () => {
+    const withRobinhood: Watchlist = {
+      ...list,
+      perpDexes: { hyperliquid: false, lighter: false, "lighter-rh": true },
+    };
+    expect(importBody(withRobinhood).perpDexes).toEqual({
+      hyperliquid: false,
+      lighter: false,
+      "lighter-rh": true,
+    });
   });
 });

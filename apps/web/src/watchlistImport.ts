@@ -1,3 +1,5 @@
+import { PERP_DEX_IDS } from "@crypto-tracker/domain/types";
+import type { PerpDexId } from "@crypto-tracker/domain/types";
 import type { Family, Watchlist } from "@crypto-tracker/domain/watchlist";
 
 /**
@@ -44,7 +46,7 @@ export type ImportEntry = {
 
 export type ImportBody = {
   entries: ImportEntry[];
-  perpDexes: { hyperliquid: boolean; lighter: boolean };
+  perpDexes: Record<PerpDexId, boolean>;
 };
 
 /**
@@ -65,10 +67,9 @@ export function importBody(list: Watchlist): ImportBody {
         : { wallet: entry.wallet.trim() }),
       ...(entry.perp === undefined ? {} : { perp: entry.perp }),
     })),
-    perpDexes: {
-      hyperliquid: list.perpDexes.hyperliquid,
-      lighter: list.perpDexes.lighter,
-    },
+    perpDexes: Object.fromEntries(
+      PERP_DEX_IDS.map((dex) => [dex, list.perpDexes[dex]]),
+    ) as Record<PerpDexId, boolean>,
   };
 }
 
