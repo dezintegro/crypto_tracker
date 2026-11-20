@@ -59,7 +59,9 @@ describe("состав отслеживаемых Активов", () => {
   it("несёт USDT и USDC в каждой EVM-Сети", () => {
     // По Базовому активу, а не по symbol: на Abstract нативного USDC нет,
     // только мостовой USDC.e, — и это те же доллары владельца.
-    for (const network of networks) {
+    // Robinhood Chain — исключение: ни USDC, ни USDT у CoinGecko на платформе
+    // robinhood нет (проверено 2026-11-20), доллар этой Сети — USDG.
+    for (const network of networks.filter((candidate) => candidate.id !== "robinhood")) {
       const bases = network.tokens.map((token) => token.base);
       expect(bases).toContain("USDT");
       expect(bases).toContain("USDC");
@@ -223,5 +225,43 @@ describe("ключи Активов", () => {
   it("не повторяются между Сетями: один symbol в разных Сетях — разные Активы", () => {
     const keys = networks.flatMap((network) => network.tokens.map((token) => token.key));
     expect(new Set(keys).size).toBe(keys.length);
+  });
+});
+
+describe("Robinhood Chain", () => {
+  const robinhood = () => networks.find((network) => network.id === "robinhood");
+  const token = (symbol: string) => tokensOf("robinhood").find((t) => t.symbol === symbol);
+
+  it("опрашивается по умолчанию через публичный узел, нативная — ETH", () => {
+    const network = robinhood();
+    expect(network?.rpcUrl).toBe("https://rpc.mainnet.chain.robinhood.com");
+    expect(network?.nativeAsset.key).toBe("coin:ethereum");
+    expect(network?.nativeAsset.base).toBe("ETH");
+  });
+
+  it("знает USDG — маржу Lighter Robinhood", () => {
+    expect(token("USDG")).toMatchObject({
+      contract: "0x5fc5360D0400a0Fd4f2af552ADD042D716F1d168",
+      decimals: 6,
+      stable: true,
+      base: "USDG",
+      price: { kind: "coin", id: "global-dollar" },
+    });
+  });
+
+  it("знает токены акций с их собственной котировкой", () => {
+    expect(token("NVDA")).toMatchObject({
+      contract: "0xd0601CE157Db5bdC3162BbaC2a2C8aF5320D9EEC",
+      decimals: 18,
+      stable: false,
+      price: { kind: "coin", id: "nvidia-robinhood-tokenized-stock" },
+    });
+  });
+
+  it("не повторяет ключей и ставит Сеть в каждый ключ", () => {
+    const keys = tokensOf("robinhood").map((t) => t.key);
+    expect(keys.length).toBeGreaterThan(2);
+    expect(new Set(keys).size).toBe(keys.length);
+    expect(keys.every((key) => key.startsWith("robinhood:"))).toBe(true);
   });
 });
