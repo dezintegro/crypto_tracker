@@ -3,6 +3,7 @@ import { decodeFunctionData, encodeFunctionResult, parseAbi } from "viem";
 import { toDecimalText, toMinorUnitsFromText } from "./decimal";
 import { buildSnapshot, createPriceCache } from "./buildSnapshot";
 import { HttpError } from "./httpError";
+import { withReference } from "./assets";
 import type {
   Config,
   NetworkConfig,
@@ -2137,6 +2138,159 @@ describe("Lighter", () => {
     const asked = requests.find((request) => request.includes("/account"))!;
     expect(asked).toContain("by=l1_address");
     expect(asked).toContain(evmAddress);
+  });
+});
+
+describe("Lighter Robinhood", () => {
+  // Маршруты называют хост: у двух деплоев одинаковые пути, и ключ "/account"
+  // ответил бы за оба сразу, не проверив, к кому Источник на самом деле пошёл.
+  const RH_ACCOUNT = "api.rh.lighter.xyz/api/v1/account";
+  const RH_DETAILS = "api.rh.lighter.xyz/api/v1/assetDetails";
+  const MAIN_ACCOUNT = `${LIGHTER}/api/v1/account`;
+  const MAIN_DETAILS = `${LIGHTER}/api/v1/assetDetails`;
+
+  const onlyRobinhood: Config = {
+    evmAddresses: config.evmAddresses,
+    networks: [],
+    perpDexes: { "lighter-rh": true },
+  };
+
+  function accountWith(asset_id: number, symbol: string, margin: string) {
+    return {
+      code: 200,
+      total: 1,
+      accounts: [
+        {
+          account_index: 54827,
+          positions: [],
+          assets: [
+            {
+              asset_id,
+              symbol,
+              balance: "0.000000",
+              locked_balance: "0.000000",
+              margin_balance: margin,
+            },
+          ],
+        },
+      ],
+    };
+  }
+
+  const usdgDetails = {
+    code: 200,
+    asset_details: [{ asset_id: 3, symbol: "USDG", decimals: 6, index_price: "1.000000" }],
+  };
+
+  it("читает маржу USDG по API Robinhood", async () => {
+    const log: string[] = [];
+    const snapshot = await buildSnapshot(
+      // Через справочник, как в приложении: стабильность USDG — его умолчание.
+      withReference(onlyRobinhood).config,
+      perpTransport(
+        {
+          [RH_ACCOUNT]: accountWith(3, "USDG", "1141.380152"),
+          [RH_DETAILS]: usdgDetails,
+          [PRICES]: {},
+        },
+        log,
+      ),
+      noWait,
+    );
+
+    expect(snapshot.unavailableSources).toEqual([]);
+    expect(snapshot.holdings).toHaveLength(1);
+    const holding = snapshot.holdings[0]!;
+    expect(holding.sourceId).toBe("lighter-rh");
+    expect(holding.asset.key).toBe("lighter-rh:USDG");
+    expect(holding.asset.stable).toBe(true);
+    expect(holding.asset.base).toBe("USDG");
+    expect(holding.asset.price).toEqual({ kind: "fixed", priceUsd: 1, venue: "Lighter Robinhood" });
+    expect(holding.amount).toBe(1_141_380_152n);
+    const perpRequests = log.filter((url) => !url.includes(PRICES));
+    expect(perpRequests.length).toBeGreaterThan(0);
+    expect(perpRequests.every((url) => url.includes("api.rh.lighter.xyz"))).toBe(true);
+  });
+
+  it("аккаунта нет — ноль Холдингов, а не отказ", async () => {
+    const log: string[] = [];
+    const snapshot = await buildSnapshot(
+      onlyRobinhood,
+      perpTransport(
+        {
+          [RH_ACCOUNT]: () => {
+            throw new HttpError(RH_ACCOUNT, 400, { code: 21100, message: "account not found" });
+          },
+          [RH_DETAILS]: usdgDetails,
+          [PRICES]: {},
+        },
+        log,
+      ),
+      noWait,
+    );
+
+    // Без этой проверки тест прошёл бы и без Источника вовсе.
+    expect(log.some((url) => url.includes(RH_ACCOUNT))).toBe(true);
+    expect(snapshot.holdings).toEqual([]);
+    expect(snapshot.unavailableSources).toEqual([]);
+  });
+
+  it("обычный Lighter и Robinhood — разные строки при одном symbol", async () => {
+    const snapshot = await buildSnapshot(
+      { ...onlyRobinhood, perpDexes: { lighter: true, "lighter-rh": true } },
+      perpTransport({
+        [MAIN_ACCOUNT]: accountWith(110, "NVDA", "2.000000"),
+        [MAIN_DETAILS]: {
+          code: 200,
+          asset_details: [{ asset_id: 110, symbol: "NVDA", decimals: 6, index_price: "153.6" }],
+        },
+        [RH_ACCOUNT]: accountWith(9, "NVDA", "1.000000"),
+        [RH_DETAILS]: {
+          code: 200,
+          asset_details: [{ asset_id: 9, symbol: "NVDA", decimals: 6, index_price: "153.6" }],
+        },
+        [PRICES]: {},
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.asset.key).sort()).toEqual([
+      "lighter-rh:NVDA",
+      "lighter:NVDA",
+    ]);
+  });
+
+  it("отказ Robinhood не роняет обычный Lighter", async () => {
+    const snapshot = await buildSnapshot(
+      { ...onlyRobinhood, perpDexes: { lighter: true, "lighter-rh": true } },
+      perpTransport({
+        [MAIN_ACCOUNT]: accountWith(3, "USDC", "5.000000"),
+        [MAIN_DETAILS]: {
+          code: 200,
+          asset_details: [{ asset_id: 3, symbol: "USDC", decimals: 6, index_price: "1.000000" }],
+        },
+        [RH_ACCOUNT]: () => {
+          throw new Error("Lighter Robinhood недоступен");
+        },
+        [RH_DETAILS]: usdgDetails,
+        [PRICES]: {},
+      }),
+      noWait,
+    );
+
+    expect(snapshot.holdings.map((holding) => holding.sourceId)).toEqual(["lighter"]);
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["lighter-rh"]);
+  });
+
+  it("включён без Адресов — честный отказ", async () => {
+    const snapshot = await buildSnapshot(
+      { evmAddresses: [], networks: [], perpDexes: { "lighter-rh": true, addresses: [] } },
+      fakeTransport({ [PRICES]: {} }),
+      noWait,
+    );
+
+    expect(snapshot.unavailableSources.map((source) => source.sourceId)).toEqual(["lighter-rh"]);
+    expect(snapshot.unavailableSources[0]!.reason).toContain("не задан ни один EVM-Адрес");
   });
 });
 

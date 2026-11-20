@@ -1352,6 +1352,9 @@ const PERP_BASE_ASSETS: Record<string, string> = {
   USDT0: "USDT",
   USDE: "USDe",
   USDH: "USDH",
+  // Маржа Lighter Robinhood. Свой номинал (эмитент Paxos), с USDC не сливается:
+  // «один к одному» между разными стейблами — догадка, а не факт.
+  USDG: "USDG",
 };
 
 /** Спотовый остаток, как его отдаёт Hyperliquid. */
@@ -1662,7 +1665,29 @@ function hyperliquidSource(addresses: WatchedAddress[], stableSymbols: string[])
 
 // ─────────── Lighter ───────────
 
-const LIGHTER_API = "https://mainnet.zklighter.elliot.ai/api/v1";
+/**
+ * Деплой Lighter. Код у деплоев общий, а биржи разные: свои аккаунты, свои
+ * номера Активов и своя маржа. Поэтому деплой — параметр одного Источника,
+ * а не копия: формат ответа меняется у обоих сразу и чинится в одном месте.
+ */
+type LighterDeployment = { id: "lighter" | "lighter-rh"; title: string; api: string };
+
+const LIGHTER: LighterDeployment = {
+  id: "lighter",
+  title: "Lighter",
+  api: "https://mainnet.zklighter.elliot.ai/api/v1",
+};
+
+/**
+ * Lighter для Robinhood Chain: перпы Robinhood Wallet. Формат API тот же,
+ * маржа — USDG, залогом бывают токенизированные акции (проверено живыми
+ * запросами 2026-11-19).
+ */
+const LIGHTER_ROBINHOOD: LighterDeployment = {
+  id: "lighter-rh",
+  title: "Lighter Robinhood",
+  api: "https://api.rh.lighter.xyz/api/v1",
+};
 
 /** Код Lighter «аккаунта нет»: приходит со статусом 400, а не с двумястами. */
 const LIGHTER_ACCOUNT_NOT_FOUND = 21100;
@@ -1699,13 +1724,14 @@ function lighterErrorCode(body: unknown): unknown {
  * а не недоступный Источник — средств просто нет.
  */
 async function lighterAccounts(
+  deployment: LighterDeployment,
   address: string,
   context: ReadContext,
 ): Promise<LighterAccount[] | undefined> {
   let response: unknown;
   try {
     response = await context.transport(
-      `${LIGHTER_API}/account?by=l1_address&value=${encodeURIComponent(address)}`,
+      `${deployment.api}/account?by=l1_address&value=${encodeURIComponent(address)}`,
       { signal: context.signal },
     );
   } catch (cause) {
@@ -1717,19 +1743,22 @@ async function lighterAccounts(
 
   const accounts = (response as { accounts?: unknown }).accounts;
   if (!Array.isArray(accounts)) {
-    throw new Error("Lighter не отдал список аккаунтов Адреса");
+    throw new Error(`${deployment.title} не отдал список аккаунтов Адреса`);
   }
   return accounts as LighterAccount[];
 }
 
 /** Число знаков и цена Активов Lighter: публичный эндпоинт, ключей не требует. */
-async function lighterDetails(context: ReadContext): Promise<Map<number, LighterDetail>> {
-  const response = (await context.transport(`${LIGHTER_API}/assetDetails`, {
+async function lighterDetails(
+  deployment: LighterDeployment,
+  context: ReadContext,
+): Promise<Map<number, LighterDetail>> {
+  const response = (await context.transport(`${deployment.api}/assetDetails`, {
     signal: context.signal,
   })) as { asset_details?: unknown };
 
   if (!Array.isArray(response.asset_details)) {
-    throw new Error("Lighter не отдал описания Активов: в ответе нет asset_details");
+    throw new Error(`${deployment.title} не отдал описания Активов: в ответе нет asset_details`);
   }
 
   const details = new Map<number, LighterDetail>();
@@ -1752,7 +1781,7 @@ async function lighterDetails(context: ReadContext): Promise<Map<number, Lighter
       // Оценить сто долларов в ноль хуже, чем честно оставить без стоимости.
       price:
         Number.isFinite(priceUsd) && priceUsd > 0
-          ? { kind: "fixed", priceUsd, venue: "Lighter" }
+          ? { kind: "fixed", priceUsd, venue: deployment.title }
           : { kind: "unknown" },
     });
   }
@@ -1760,9 +1789,14 @@ async function lighterDetails(context: ReadContext): Promise<Map<number, Lighter
 }
 
 /** Строковое поле остатка. Отсутствие поля — не ноль, а неразобранный ответ. */
-function lighterField(value: unknown, decimals: number, symbol: string): bigint {
+function lighterField(
+  deployment: LighterDeployment,
+  value: unknown,
+  decimals: number,
+  symbol: string,
+): bigint {
   if (typeof value !== "string") {
-    throw new Error(`Lighter отдал остаток Актива ${symbol} без одной из частей`);
+    throw new Error(`${deployment.title} отдал остаток Актива ${symbol} без одной из частей`);
   }
   return toMinorUnitsFromText(value, decimals);
 }
@@ -1782,10 +1816,14 @@ function lighterField(value: unknown, decimals: number, symbol: string): bigint 
  * не указал — все EVM-Адреса. Остатки складываются в пределах ОДНОГО Адреса:
  * общая копилка на все Адреса потеряла бы, где лежат деньги.
  */
-function lighterSource(addresses: WatchedAddress[], stableSymbols: string[]): Source {
+function lighterSource(
+  deployment: LighterDeployment,
+  addresses: WatchedAddress[],
+  stableSymbols: string[],
+): Source {
   return {
-    id: "lighter",
-    title: SOURCE_TITLES.lighter,
+    id: deployment.id,
+    title: deployment.title,
     kind: "perp-dex",
     read: async (context): Promise<Reading[]> => {
       const readings: Reading[] = [];
@@ -1793,14 +1831,14 @@ function lighterSource(addresses: WatchedAddress[], stableSymbols: string[]): So
       let details: Map<number, LighterDetail> | undefined;
 
       for (const entry of addresses) {
-        const accounts = await lighterAccounts(entry.address, context);
+        const accounts = await lighterAccounts(deployment, entry.address, context);
         // Адреса нет на Lighter — успех с нулём Холдингов. Описания Активов
         // при этом не нужны, и второй запрос не выполняется.
         if (accounts === undefined) {
           continue;
         }
 
-        const known = (details ??= await lighterDetails(context));
+        const known = (details ??= await lighterDetails(deployment, context));
 
         // Один L1-Адрес отвечает нескольким аккаунтам: мастер плюс субаккаунты,
         // у каждого свои остатки. Взять accounts[0] значило бы занизить сумму
@@ -1808,12 +1846,12 @@ function lighterSource(addresses: WatchedAddress[], stableSymbols: string[]): So
         const amounts = new Map<number, bigint>();
         for (const account of accounts) {
           if (!Array.isArray(account.assets)) {
-            throw new Error("Lighter отдал аккаунт без списка Активов");
+            throw new Error(`${deployment.title} отдал аккаунт без списка Активов`);
           }
           for (const asset of account.assets as LighterAsset[]) {
             const id = asset.asset_id;
             if (typeof id !== "number") {
-              throw new Error("Lighter отдал остаток без asset_id");
+              throw new Error(`${deployment.title} отдал остаток без asset_id`);
             }
             // Барьер до проверки на нуль, а не после: isZeroText считает
             // нулём любое не-строковое значение, и без него смена
@@ -1822,7 +1860,7 @@ function lighterSource(addresses: WatchedAddress[], stableSymbols: string[]): So
             // барьер стоит на том же месте и по той же причине.
             for (const part of [asset.balance, asset.locked_balance, asset.margin_balance]) {
               if (typeof part !== "string") {
-                throw new Error(`Lighter отдал остаток Актива ${id} не строкой`);
+                throw new Error(`${deployment.title} отдал остаток Актива ${id} не строкой`);
               }
             }
             // Нулевая запись в Снимок всё равно не попадёт — описание не нужно.
@@ -1838,12 +1876,12 @@ function lighterSource(addresses: WatchedAddress[], stableSymbols: string[]): So
             // Без числа знаков количество не привести, а пропуск Актива занизил бы
             // сумму молча — при формально полном Снимке.
             if (detail === undefined) {
-              throw new Error(`Lighter не отдал описание Актива с asset_id ${id}`);
+              throw new Error(`${deployment.title} не отдал описание Актива с asset_id ${id}`);
             }
             const amount =
-              lighterField(asset.balance, detail.decimals, detail.symbol) +
-              lighterField(asset.locked_balance, detail.decimals, detail.symbol) +
-              lighterField(asset.margin_balance, detail.decimals, detail.symbol);
+              lighterField(deployment, asset.balance, detail.decimals, detail.symbol) +
+              lighterField(deployment, asset.locked_balance, detail.decimals, detail.symbol) +
+              lighterField(deployment, asset.margin_balance, detail.decimals, detail.symbol);
             amounts.set(id, (amounts.get(id) ?? 0n) + amount);
           }
         }
@@ -1859,7 +1897,9 @@ function lighterSource(addresses: WatchedAddress[], stableSymbols: string[]): So
             asset: {
               // Ключ несёт Источник: число знаков одного и того же Актива
               // на Lighter и в Сетях разное, складывать bigint напрямую нельзя.
-              key: `lighter:${detail.symbol}`,
+              // Деплой в ключе по той же причине: NVDA на двух биржах Lighter —
+              // разные деньги с разными номерами Активов.
+              key: `${deployment.id}:${detail.symbol}`,
               symbol: detail.symbol,
               decimals: detail.decimals,
               stable: isDeclaredStable(stableSymbols, detail.symbol),
@@ -1972,7 +2012,8 @@ export const SOURCE_TITLES = {
   ton: "TON",
   bybit: "Bybit",
   hyperliquid: "Hyperliquid",
-  lighter: "Lighter",
+  lighter: LIGHTER.title,
+  "lighter-rh": LIGHTER_ROBINHOOD.title,
 } as const satisfies Record<string, string>;
 
 /**
@@ -2058,8 +2099,20 @@ export function listSources(config: Config): Source[] {
   if (config.perpDexes?.lighter === true) {
     sources.push(
       perpAddresses.length > 0
-        ? lighterSource(perpAddresses, config.stableSymbols ?? [])
+        ? lighterSource(LIGHTER, perpAddresses, config.stableSymbols ?? [])
         : misconfiguredSource("lighter", SOURCE_TITLES.lighter, "perp-dex", noPerpAddresses),
+    );
+  }
+  if (config.perpDexes?.["lighter-rh"] === true) {
+    sources.push(
+      perpAddresses.length > 0
+        ? lighterSource(LIGHTER_ROBINHOOD, perpAddresses, config.stableSymbols ?? [])
+        : misconfiguredSource(
+            "lighter-rh",
+            SOURCE_TITLES["lighter-rh"],
+            "perp-dex",
+            noPerpAddresses,
+          ),
     );
   }
 

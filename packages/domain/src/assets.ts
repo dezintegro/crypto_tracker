@@ -570,8 +570,9 @@ export const networks: NetworkConfig[] = [ethereum, arbitrum, base, bsc, polygon
  * Активы перп-дексов приходят списком, которого мы не знаем заранее, поэтому
  * их стабильность объявляется здесь, а не угадывается по symbol. Регистр
  * значащий: Hyperliquid называет Ethena USDe символом USDE, а не USDe.
+ * USDG — маржа Lighter Robinhood.
  */
-export const stableSymbols: string[] = ["USDC", "USDT", "USDT0", "USDH", "USDE"];
+export const stableSymbols: string[] = ["USDC", "USDT", "USDT0", "USDH", "USDE", "USDG"];
 
 /**
  * Личная конфигурация — набор ПЕРЕОПРЕДЕЛЕНИЙ, а не полная копия. Всё, чего

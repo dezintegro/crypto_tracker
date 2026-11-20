@@ -261,6 +261,18 @@ export type WatchedAddress = {
   wallet?: string;
 };
 
+/**
+ * Перп-дексы, которые приложение умеет читать. Один перечень на домен, фронт
+ * и сервер: флаг, забытый в одном из ручных списков, молча выключал бы
+ * Источник — галочка стоит, а средств в сумме нет.
+ *
+ * `lighter-rh` — отдельный деплой Lighter для Robinhood Chain: своё API,
+ * свои аккаунты и номера Активов, это другая биржа с тем же кодом.
+ */
+export const PERP_DEX_IDS = ["hyperliquid", "lighter", "lighter-rh"] as const;
+
+export type PerpDexId = (typeof PERP_DEX_IDS)[number];
+
 export type Config = {
   /**
    * Отслеживаемые EVM-Адреса. Каждый объявляется ОДИН раз и проверяется
@@ -356,9 +368,7 @@ export type Config = {
    * не попадают. Невключённый Источник — выключенный, а не недоступный:
    * его нет в списке вовсе и Полноту он не портит.
    */
-  perpDexes?: {
-    hyperliquid?: boolean;
-    lighter?: boolean;
+  perpDexes?: Partial<Record<PerpDexId, boolean>> & {
     /**
      * По каким EVM-Адресам спрашивать. Счёт на перп-дексе обычно привязан
      * к одному Адресу, поэтому явное перечисление экономит запросы: три
