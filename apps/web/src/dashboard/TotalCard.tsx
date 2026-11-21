@@ -1,4 +1,4 @@
-import { formatMoment, formatShare, formatUsd } from "../format";
+import { formatMoment, formatShare, formatSnapshotMoment, formatUsd } from "../format";
 
 /**
  * С чем сравнивать текущую сумму. Истории Снимков пока нет (этап 2), но
@@ -10,22 +10,38 @@ export type Previous = {
   at: Date;
 };
 
-/** Общая сумма Портфеля — то единственное число, с которого начинается экран. */
+/**
+ * Общая сумма Портфеля — то единственное число, с которого начинается экран.
+ * Справа момент Снимка и разница с прошлым: без них непонятно, насколько
+ * свежее число и куда оно движется.
+ */
 export function TotalCard({
   valueUsd,
+  at,
   previous,
   busy,
 }: {
   /** До первого Снимка суммы нет вовсе: ноль здесь читался бы как ответ. */
   valueUsd?: number;
+  at?: Date;
   previous?: Previous;
   busy: boolean;
 }) {
   return (
     <section className="panel total-card" data-busy={busy}>
       <p className="total">{valueUsd === undefined ? "—" : formatUsd(valueUsd)}</p>
-      {valueUsd !== undefined && previous !== undefined && (
-        <Delta valueUsd={valueUsd} previous={previous} />
+      {at !== undefined && (
+        <div className="total-meta">
+          <span>Снимок собран {formatSnapshotMoment(at)}</span>
+          {valueUsd !== undefined && previous !== undefined ? (
+            <Delta valueUsd={valueUsd} previous={previous} />
+          ) : (
+            <span className="delta none" data-tip="Разница появится вместе с историей Снимков">
+              <i aria-hidden="true" />
+              прошлого Снимка нет
+            </span>
+          )}
+        </div>
       )}
     </section>
   );

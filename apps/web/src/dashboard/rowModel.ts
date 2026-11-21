@@ -90,15 +90,17 @@ export function splitDust<T>(
 // ─────────── Подписи строк ───────────
 
 /**
- * Строка Актива: где лежит и стабилен ли. При нескольких формах впереди их
- * число — один symbol может стоять у разных строк, и подпись Источниками
+ * Строка Актива: где лежит и стабилен ли. При нескольких формах (не пыли)
+ * впереди их число — один symbol может стоять у разных строк, и подпись Источниками
  * ставится всегда, чтобы их различить.
  */
 export function assetSub(row: AssetRow): string {
   const kept = splitDust(row.places, (place) => place.valueUsd, row.valueUsd).kept;
+  // Формы-пыль не в счёт: мостовые копейки не делают USDT «тремя формами».
+  const forms = splitDust(row.forms, (form) => form.valueUsd, row.valueUsd).kept.length;
   const parts: string[] = [];
-  if (row.forms.length > 1) {
-    parts.push(plural(row.forms.length, "форма", "формы", "форм"));
+  if (forms > 1) {
+    parts.push(plural(forms, "форма", "формы", "форм"));
   }
   const where = nameList(kept.map((place) => place.sourceTitle));
   if (where !== "") {

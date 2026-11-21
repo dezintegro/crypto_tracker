@@ -2,10 +2,13 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { formatShare, formatUsd } from "../format";
 import { SERIES_COLORS, seriesColor, tailColor } from "./palette";
 import { squarify } from "./treemapLayout";
+import { nameList } from "./rowModel";
 
 export type TreemapRow = {
   key: string;
   title: string;
+  /** Подпись строки — вторая строка тултипа плитки. */
+  sub?: string;
   valueUsd: number;
   share: number;
   href?: string;
@@ -25,7 +28,15 @@ export type TreemapView = {
 export const TREEMAP_MIN_SHARE = 0.01;
 
 /** Высота карты. Ширина берётся от контейнера. */
-const HEIGHT = 340;
+const HEIGHT = 320;
+
+/**
+ * Что помещается в плитку: имя, затем число, затем доля. Пороги подобраны
+ * по кеглю подписи — ниже них текст обрезался бы на полуслове.
+ */
+const LABEL_MIN = { w: 56, h: 28 };
+const VALUE_MIN = { w: 70, h: 46 };
+const SHARE_MIN_W = 130;
 
 /**
  * Тримап с переключением между разрезами: площадь плитки — доля в Портфеле.
@@ -64,7 +75,14 @@ export function TreemapWidget({ views }: { views: TreemapView[] }) {
   const items = shown.map((row, rank) => ({ row, rank, color: rank < SERIES_COLORS ? seriesColor(rank) : tailColor(rank) }));
   if (tail.length > 0) {
     items.push({
-      row: { key: "others", title: `Остальные · ${tail.length}`, valueUsd: tailValue, share: tailShare, href: view.othersHref },
+      row: {
+        key: "others",
+        title: `Остальные · ${tail.length}`,
+        sub: nameList(tail.map((row) => row.title)),
+        valueUsd: tailValue,
+        share: tailShare,
+        href: view.othersHref,
+      },
       rank: items.length,
       color: "var(--series-other)",
     });
@@ -77,7 +95,7 @@ export function TreemapWidget({ views }: { views: TreemapView[] }) {
       <div className="widget-head">
         <div>
           <h2>Карта Портфеля</h2>
-          <p className="hint">Площадь плитки — доля в Портфеле</p>
+          <p className="hint">Площадь плитки — доля в Портфеле. Плитки мельче процента собраны в «Остальные»</p>
         </div>
         <div className="segmented" role="tablist">
           {views.map((candidate) => (
@@ -99,15 +117,16 @@ export function TreemapWidget({ views }: { views: TreemapView[] }) {
       ) : (
         <div className="treemap" ref={box} style={{ height: HEIGHT }}>
           {tiles.map(({ item, rect }) => {
-            const roomy = rect.w >= 72 && rect.h >= 44;
-            const tall = rect.h >= 64;
+            const labeled = rect.w >= LABEL_MIN.w && rect.h >= LABEL_MIN.h;
+            const valued = rect.w >= VALUE_MIN.w && rect.h >= VALUE_MIN.h;
             const Tile = item.row.href === undefined ? "div" : "a";
             return (
               <Tile
                 key={item.row.key}
                 className="tile"
+                data-dim={item.rank >= SERIES_COLORS || item.row.key === "others"}
                 href={item.row.href}
-                title={`${item.row.title} — ${formatUsd(item.row.valueUsd)} · ${formatShare(item.row.share)}`}
+                data-tip={`${item.row.title} — ${formatUsd(item.row.valueUsd)} · ${formatShare(item.row.share)}|k:${item.row.sub ?? "Открыть панель"}`}
                 style={{
                   left: rect.x + 1,
                   top: rect.y + 1,
@@ -116,14 +135,11 @@ export function TreemapWidget({ views }: { views: TreemapView[] }) {
                   background: item.color,
                 }}
               >
-                {roomy && (
-                  <span className="tile-label">
-                    <b>{item.row.title}</b>
-                    {tall && (
-                      <span>
-                        {formatUsd(item.row.valueUsd)} · {formatShare(item.row.share)}
-                      </span>
-                    )}
+                {labeled && <b>{item.row.title}</b>}
+                {valued && (
+                  <span>
+                    {formatUsd(item.row.valueUsd)}
+                    {rect.w >= SHARE_MIN_W && ` · ${formatShare(item.row.share)}`}
                   </span>
                 )}
               </Tile>

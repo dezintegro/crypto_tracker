@@ -1,23 +1,39 @@
 import { formatShare, formatUsd } from "../format";
+import type { Folded } from "./fold";
 import { seriesColor } from "./palette";
-import type { ShareRow } from "./ShareWidget";
+import { nameList } from "./rowModel";
+import { OTHERS_KEY, Rows } from "./Rows";
+import type { ShareRow } from "./Rows";
+
+/** Любой ранг за верхушкой красится серым. */
+const SERIES_TAIL = Number.MAX_SAFE_INTEGER;
 
 /**
- * Виджет «полоса и строки»: доли одной полосой, под ней каждая строка
- * поимённо. Для разрезов, где строк мало и все они нужны целиком —
- * стабильность, вид Источника, Источники.
+ * Виджет «полоса и строки»: доли одной полосой, под ней строки поимённо.
+ * Для разрезов, где строк мало, — вид Источника, Источники. С `fold`
+ * мелкие строки складываются в «Остальные N» с раскрытием в панели.
  */
 export function BarWidget({
   title,
   hint,
   rows,
+  fold,
+  othersHref,
   empty = "Холдингов нет.",
 }: {
   title: string;
   hint?: string;
   rows: ShareRow[];
+  fold?: (rows: ShareRow[]) => Folded<ShareRow>;
+  othersHref?: string;
   empty?: string;
 }) {
+  const folded = fold?.(rows);
+  const top = folded?.top ?? rows;
+  const tail = folded?.others;
+  const hasOthers = tail !== undefined && tail.rows.length > 0 && othersHref !== undefined;
+  const othersSub = tail === undefined ? "" : nameList(tail.rows.map((row) => row.title));
+
   return (
     <section className="panel widget">
       <h2>{title}</h2>
@@ -28,39 +44,31 @@ export function BarWidget({
       ) : (
         <>
           <div className="bar">
-            {rows.map((row, rank) => (
-              <span key={row.key} style={{ width: `${row.share * 100}%`, background: seriesColor(rank) }} />
+            {top.map((row, rank) => (
+              <span
+                key={row.key}
+                style={{ width: `${row.share * 100}%`, background: seriesColor(rank) }}
+                data-tip={`${row.title} — ${formatUsd(row.valueUsd)} · ${formatShare(row.share)}${row.sub ? `|k:${row.sub}` : ""}`}
+              />
             ))}
+            {hasOthers && (
+              <span
+                key={OTHERS_KEY}
+                style={{ width: `${tail.share * 100}%`, background: seriesColor(SERIES_TAIL) }}
+                data-tip={`Остальные — ${formatUsd(tail.valueUsd)} · ${formatShare(tail.share)}|k:${othersSub}`}
+              />
+            )}
           </div>
-          <ul className="rows">
-            {rows.map((row, rank) => (
-              <li key={row.key}>
-                <i className="dot" style={{ background: seriesColor(rank) }} />
-                <RowTitle row={row} />
-                <span className="value">{formatUsd(row.valueUsd)}</span>
-                <span className="share">{formatShare(row.share)}</span>
-              </li>
-            ))}
-          </ul>
+          <Rows
+            rows={top}
+            others={
+              hasOthers
+                ? { count: tail.rows.length, valueUsd: tail.valueUsd, share: tail.share, sub: othersSub, href: othersHref }
+                : undefined
+            }
+          />
         </>
       )}
     </section>
-  );
-}
-
-/** Название строки: ссылкой в панель, если строке есть что раскрыть. */
-export function RowTitle({ row }: { row: ShareRow }) {
-  const inner = (
-    <>
-      <span className="symbol">{row.title}</span>
-      {row.sub !== undefined && <span className="where">{row.sub}</span>}
-    </>
-  );
-  return row.href === undefined ? (
-    <span className="row-link">{inner}</span>
-  ) : (
-    <a className="row-link" href={row.href}>
-      {inner}
-    </a>
   );
 }

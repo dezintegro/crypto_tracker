@@ -1,26 +1,23 @@
+import { useState } from "react";
 import type { ReactNode } from "react";
 import { formatShare, formatUsd } from "../format";
 import { foldTail } from "./fold";
 import { seriesColor } from "./palette";
 import { Donut } from "./Donut";
-import { RowTitle } from "./BarWidget";
+import { nameList } from "./rowModel";
+import { OTHERS_KEY, Rows } from "./Rows";
+import type { ShareRow } from "./Rows";
 
-/** Строка любого разреза, пригодная для виджета долей. */
-export type ShareRow = {
-  key: string;
-  title: string;
-  /** Подпись рядом с названием: формы, стабильность, Источники. */
-  sub?: ReactNode;
-  valueUsd: number;
-  share: number;
-  /** Куда ведёт строка. Строке без раскрытия ссылка не нужна. */
-  href?: string;
-};
+export type { ShareRow } from "./Rows";
+
+/** Любой ранг за верхушкой красится серым. */
+const SERIES_TAIL = Number.MAX_SAFE_INTEGER;
 
 /**
  * Виджет «верхушка разреза»: донат с числом в центре и первые строки
- * поимённо, хвост — одной строкой «Остальные». Не знает, что за разрез
- * перед ним: Источники и Активы показываются им одинаково.
+ * поимённо, хвост — одной строкой «Остальные». Наведение на сектор
+ * подсвечивает строку, наведение на строку — сектор: донат и список
+ * читаются как одно.
  */
 export function ShareWidget({
   title,
@@ -29,6 +26,7 @@ export function ShareWidget({
   center,
   caption,
   othersHref,
+  footer,
   empty = "Холдингов нет.",
 }: {
   title: string;
@@ -37,22 +35,26 @@ export function ShareWidget({
   center: ReactNode;
   caption?: ReactNode;
   othersHref: string;
+  /** Под строками, внутри карточки: подсказка, которая к ним относится. */
+  footer?: ReactNode;
   empty?: string;
 }) {
+  const [hotKey, setHotKey] = useState<string | undefined>(undefined);
   const folded = foldTail(rows);
   const hasOthers = folded.others.rows.length > 0;
+  const othersSub = nameList(folded.others.rows.map((row) => row.title));
 
   const segments = folded.top.map((row, rank) => ({
     key: row.key,
-    title: `${row.title} — ${formatUsd(row.valueUsd)} · ${formatShare(row.share)}`,
+    tip: `${row.title} — ${formatUsd(row.valueUsd)} · ${formatShare(row.share)}${row.sub ? `|k:${row.sub}` : ""}`,
     share: row.share,
     color: seriesColor(rank),
     href: row.href,
   }));
   if (hasOthers) {
     segments.push({
-      key: "others",
-      title: `Остальные — ${formatUsd(folded.others.valueUsd)} · ${formatShare(folded.others.share)}`,
+      key: OTHERS_KEY,
+      tip: `Остальные — ${formatUsd(folded.others.valueUsd)} · ${formatShare(folded.others.share)}|k:${othersSub}`,
       share: folded.others.share,
       color: seriesColor(SERIES_TAIL),
       href: othersHref,
@@ -68,32 +70,26 @@ export function ShareWidget({
         <p className="empty">{empty}</p>
       ) : (
         <>
-          <Donut segments={segments} center={center} caption={caption} />
-          <ul className="rows">
-            {folded.top.map((row, rank) => (
-              <li key={row.key}>
-                <i className="dot" style={{ background: seriesColor(rank) }} />
-                <RowTitle row={row} />
-                <span className="value">{formatUsd(row.valueUsd)}</span>
-                <span className="share">{formatShare(row.share)}</span>
-              </li>
-            ))}
-            {hasOthers && (
-              <li>
-                <i className="dot" style={{ background: seriesColor(SERIES_TAIL) }} />
-                <a className="row-link others" href={othersHref}>
-                  Остальные <span className="count">{folded.others.rows.length}</span>
-                </a>
-                <span className="value">{formatUsd(folded.others.valueUsd)}</span>
-                <span className="share">{formatShare(folded.others.share)}</span>
-              </li>
-            )}
-          </ul>
+          <Donut segments={segments} center={center} caption={caption} hotKey={hotKey} onHot={setHotKey} />
+          <Rows
+            rows={folded.top}
+            others={
+              hasOthers
+                ? {
+                    count: folded.others.rows.length,
+                    valueUsd: folded.others.valueUsd,
+                    share: folded.others.share,
+                    sub: othersSub,
+                    href: othersHref,
+                  }
+                : undefined
+            }
+            hotKey={hotKey}
+            onHot={setHotKey}
+          />
         </>
       )}
+      {footer}
     </section>
   );
 }
-
-/** Любой ранг за верхушкой красится серым. */
-const SERIES_TAIL = Number.MAX_SAFE_INTEGER;

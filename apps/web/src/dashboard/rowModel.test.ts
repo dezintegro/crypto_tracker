@@ -107,6 +107,17 @@ describe("assetSub", () => {
     expect(assetSub(row)).toBe("Ethereum, Tron · стабильный");
   });
 
+  it("формы-пыль не считаются: мостовые копейки не делают строку многоформенной", () => {
+    const eth = place({ sourceTitle: "Ethereum", valueUsd: 1019 });
+    const arb = place({ sourceTitle: "Arbitrum One", valueUsd: 0.005 });
+    const row = assetRow({ stable: true, places: [eth, arb] });
+    row.forms = [
+      { identity: "a", symbol: "USDT", stable: true, valueUsd: 1019, share: 0.5, hasUnpriced: false, places: [eth] },
+      { identity: "b", symbol: "USDT", stable: true, valueUsd: 0.005, share: 0, hasUnpriced: false, places: [arb] },
+    ];
+    expect(assetSub(row)).toBe("Ethereum · стабильный");
+  });
+
   it("несколько форм — счётчик и Источники", () => {
     const solana = place({ sourceTitle: "Solana", valueUsd: 2000, symbol: "SOL" });
     const hyper = place({ sourceTitle: "Hyperliquid", valueUsd: 75, symbol: "SOL" });
