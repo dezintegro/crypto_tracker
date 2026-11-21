@@ -26,7 +26,7 @@ import type { ShareRow } from "./dashboard/ShareWidget";
 import { Drawer } from "./dashboard/Drawer";
 import { ThemeToggle } from "./dashboard/ThemeToggle";
 import { ADDRESSES_ROUTE, addressesRoute, drawerRoute, parseDrawer } from "./dashboard/routes";
-import { addressSub, addressTitle, assetSub, labelNudge, nameList, plural, sourceSub } from "./dashboard/rowModel";
+import { addressSub, addressTitle, assetIdentityByKey, assetSub, labelNudge, nameList, plural, sourceSub } from "./dashboard/rowModel";
 import { foldSources } from "./dashboard/fold";
 import { useNow } from "./ui/useNow";
 import { toast } from "./ui/toast";
@@ -171,13 +171,17 @@ function Portfolio() {
     () =>
       shown === undefined
         ? undefined
-        : {
-            stability: byStability(shown),
-            sourceKind: bySourceKind(shown),
-            source: bySource(shown),
-            asset: byAsset(shown),
-            address: byAddress(shown),
-          },
+        : (() => {
+            const asset = byAsset(shown);
+            return {
+              stability: byStability(shown),
+              sourceKind: bySourceKind(shown),
+              source: bySource(shown),
+              asset,
+              address: byAddress(shown),
+              assetIdentity: assetIdentityByKey(asset.rows),
+            };
+          })(),
     [shown],
   );
 
