@@ -1,7 +1,8 @@
 import { Fragment } from "react";
-import type { AssetPlace, AssetRow, SourceRow } from "@crypto-tracker/domain/slices";
+import type { AssetPlace, AssetRow } from "@crypto-tracker/domain/slices";
 import { toDecimalNumber } from "@crypto-tracker/domain/decimal";
 import { formatAmount, formatUsd } from "../format";
+import { kindTitle, shortAddress, sourceTitles } from "./rowModel";
 
 /**
  * Раскрытие строки: из чего она набралась. Общая часть боковой панели
@@ -95,19 +96,14 @@ export function placesAmount(places: AssetPlace[], symbol: string): string {
 }
 
 /**
- * Источники, в которых лежит Актив, — перечислением и без повторов. Мест
- * в одном Источнике бывает несколько: один Актив на двух Адресах владельца
- * в одной Сети — это две записи, но Источник у них один.
+ * Подписи Адресов и Источников переехали в модель строки; реэкспорт держит
+ * старых потребителей, пока панель не переписана.
  */
-export function sourceTitles(places: AssetPlace[]): string {
-  return [...new Set(places.map((place) => place.sourceTitle))].join(", ");
-}
+export { kindTitle, shortAddress, sourceTitles } from "./rowModel";
 
 /**
- * Чем подписан Адрес: сокращённой записью — начало и конец, — потому что две
- * строки шестнадцатеричных цифр целиком неразличимы на глаз. Полный Адрес
- * остаётся доступен в title. Рядом стоит ярлык Кошелька, если владелец его
- * дал: он подписывает Адрес, а не заменяет его. У биржи Адреса нет вовсе.
+ * Чем подписан Адрес: сокращённой записью и ярлыком Кошелька рядом, если
+ * владелец его дал. У биржи Адреса нет вовсе.
  */
 export function AddressLabel({ address, wallet }: { address?: string; wallet?: string }) {
   if (address === undefined) {
@@ -119,13 +115,4 @@ export function AddressLabel({ address, wallet }: { address?: string; wallet?: s
       {wallet !== undefined && <span className="wallet"> · {wallet}</span>}
     </span>
   );
-}
-
-/** Сокращение Адреса до начала и конца. Полная запись остаётся в title. */
-export function shortAddress(address: string): string {
-  return address.length > 14 ? `${address.slice(0, 6)}…${address.slice(-4)}` : address;
-}
-
-export function kindTitle(kind: SourceRow["kind"]): string {
-  return kind === "onchain" ? "он-чейн" : kind === "perp-dex" ? "перп-декс" : "биржа";
 }

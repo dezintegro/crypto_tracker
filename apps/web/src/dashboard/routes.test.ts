@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { drawerRoute, parseDrawer } from "./routes";
+import { addressesRoute, drawerRoute, parseAddresses, parseDrawer } from "./routes";
 import type { DrawerTarget } from "./routes";
 
 describe("маршруты боковой панели", () => {
@@ -22,5 +22,20 @@ describe("маршруты боковой панели", () => {
     expect(parseDrawer("#/")).toBeUndefined();
     expect(parseDrawer("#/addresses")).toBeUndefined();
     expect(parseDrawer("#/asset/")).toBeUndefined();
+  });
+});
+
+describe("маршрут модалки Адресов", () => {
+  it("открыта, с фокусом в первом пустом ярлыке и в ярлыке Адреса", () => {
+    expect(parseAddresses("#/addresses")).toEqual({});
+    expect(parseAddresses("#/addresses/label")).toEqual({ focus: "first" });
+    expect(parseAddresses(addressesRoute("0xAb/c"))).toEqual({ focus: "0xAb/c" });
+    expect(parseAddresses(addressesRoute("first"))).toEqual({ focus: "first" });
+  });
+
+  it("хвост Адресов и главная — не модалка", () => {
+    expect(parseAddresses("#/addresses/others")).toBeUndefined();
+    expect(parseAddresses("#/")).toBeUndefined();
+    expect(parseDrawer(addressesRoute("0xAb"))).toBeUndefined();
   });
 });

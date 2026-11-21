@@ -25,15 +25,13 @@ import { BarWidget } from "./dashboard/BarWidget";
 import type { ShareRow } from "./dashboard/ShareWidget";
 import { Drawer } from "./dashboard/Drawer";
 import { ThemeToggle } from "./dashboard/ThemeToggle";
-import { drawerRoute, parseDrawer } from "./dashboard/routes";
+import { ADDRESSES_ROUTE, drawerRoute, parseDrawer } from "./dashboard/routes";
 import { kindTitle, shortAddress, sourceTitles } from "./dashboard/details";
 import { useTheme } from "./theme";
 import { useDashboardGapCheck } from "./dashboard/devChecks";
 import "./styles.css";
 
 const priceCache = createPriceCache();
-
-const ADDRESSES_ROUTE = "#/addresses";
 
 /**
  * Две страницы — дашборд и Адреса — различаются хэшем. Роутер ради двух

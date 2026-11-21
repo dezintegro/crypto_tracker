@@ -62,3 +62,34 @@ export function parseDrawer(hash: string): DrawerTarget | undefined {
       return { kind: "address", key: value };
   }
 }
+
+/**
+ * Модалка Адресов открыта поверх главной, и это тоже записано в хэше:
+ *
+ *   #/addresses                 — модалка
+ *   #/addresses/label           — с фокусом в первом пустом поле ярлыка
+ *   #/addresses/label/<Адрес>   — с фокусом в поле ярлыка этого Адреса
+ *
+ * `#/addresses/others` — хвост разреза по Адресу, это панель, а не модалка.
+ */
+export const ADDRESSES_ROUTE = "#/addresses";
+
+export type AddressesFocus = "first" | string;
+
+export function addressesRoute(focus?: AddressesFocus): string {
+  if (focus === undefined) {
+    return ADDRESSES_ROUTE;
+  }
+  return focus === "first" ? `${ADDRESSES_ROUTE}/label` : `${ADDRESSES_ROUTE}/label/${encodeURIComponent(focus)}`;
+}
+
+export function parseAddresses(hash: string): { focus?: AddressesFocus } | undefined {
+  if (hash === ADDRESSES_ROUTE) {
+    return {};
+  }
+  if (hash === `${ADDRESSES_ROUTE}/label`) {
+    return { focus: "first" };
+  }
+  const match = /^#\/addresses\/label\/(.+)$/.exec(hash);
+  return match === null || match[1] === undefined ? undefined : { focus: decodeURIComponent(match[1]) };
+}

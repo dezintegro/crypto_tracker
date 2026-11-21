@@ -34,3 +34,26 @@ export function foldTail<Row extends { valueUsd: number; share: number }>(
     },
   };
 }
+
+/**
+ * Свёртка по доле, а не по числу строк: всё мельче `minShare` — в хвост.
+ * Строки разреза уже идут по убыванию стоимости.
+ */
+export function foldSmall<Row extends { valueUsd: number; share: number }>(
+  rows: Row[],
+  minShare: number,
+): Folded<Row> {
+  const top = rows.filter((row) => row.share >= minShare);
+  return foldTail(rows, top.length);
+}
+
+/** Источники мельче процента сворачиваются в «Остальные N». */
+export const SOURCE_MIN_SHARE = 0.01;
+
+/**
+ * Хвост разреза по Источнику. Одна функция на виджет, панель хвоста и крошку
+ * «Остальные»: иначе строка была бы в хвосте на главной и не в хвосте в панели.
+ */
+export function foldSources<Row extends { valueUsd: number; share: number }>(rows: Row[]): Folded<Row> {
+  return foldSmall(rows, SOURCE_MIN_SHARE);
+}

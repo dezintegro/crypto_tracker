@@ -8,10 +8,19 @@ import { useEffect, useState } from "react";
 export type Theme = "dark" | "light" | "system";
 
 export const THEMES: { id: Theme; title: string }[] = [
-  { id: "dark", title: "Тёмная" },
-  { id: "light", title: "Светлая" },
-  { id: "system", title: "Системная" },
+  { id: "system", title: "системная" },
+  { id: "dark", title: "тёмная" },
+  { id: "light", title: "светлая" },
 ];
+
+/**
+ * Тема переключается одной кнопкой по кругу: системная → тёмная → светлая.
+ * Порядок круга — порядок THEMES.
+ */
+export function nextTheme(theme: Theme): Theme {
+  const index = THEMES.findIndex((candidate) => candidate.id === theme);
+  return THEMES[(index + 1) % THEMES.length]!.id;
+}
 
 const STORAGE_KEY = "crypto-tracker.theme";
 const DEFAULT_THEME: Theme = "dark";
