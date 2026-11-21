@@ -1,4 +1,5 @@
 import type { AddressRow, AssetPlace, AssetRow, SourceRow } from "@crypto-tracker/domain/slices";
+import { addressIdentity } from "@crypto-tracker/domain/watchlist";
 import type { WatchedEntry } from "@crypto-tracker/domain/watchlist";
 
 /**
@@ -203,19 +204,25 @@ export function labelNudge(entries: WatchedEntry[]): { text: string; link: strin
 }
 
 /**
- * Что Снимок знает об Адресе Списка: стоимость и Источники. EVM-Адрес
- * в Списке бывает с контрольной суммой, а в Снимке — строчными; остальные
- * семейства различают регистр, и сравниваются точно.
+ * Тот же ли это Адрес. Одна запись бывает несколькими строками: контрольная
+ * сумма и строчные у EVM, EQ/UQ/сырая форма у TON, base58 и hex у Tron, —
+ * поэтому сравнивается тождественность Адреса, а не текст (как в relabel).
  */
+function sameAddress(entry: WatchedEntry, address: string): boolean {
+  return addressIdentity(entry.family, address) === addressIdentity(entry.family, entry.address);
+}
+
+/** Запись Списка для Адреса из Снимка: туда ведёт «Дать ярлык Кошельку». */
+export function findEntry(entries: WatchedEntry[], address: string): WatchedEntry | undefined {
+  return entries.find((entry) => sameAddress(entry, address));
+}
+
+/** Что Снимок знает об Адресе Списка: стоимость и Источники. */
 export function entrySummary(
   entry: WatchedEntry,
   rows: AddressRow[],
 ): { valueUsd: number; sources: string } | undefined {
-  const same =
-    entry.family === "evm"
-      ? (address: string) => address.toLowerCase() === entry.address.toLowerCase()
-      : (address: string) => address === entry.address;
-  const row = rows.find((candidate) => candidate.address !== undefined && same(candidate.address));
+  const row = rows.find((candidate) => candidate.address !== undefined && sameAddress(entry, candidate.address));
   if (row === undefined) {
     return undefined;
   }

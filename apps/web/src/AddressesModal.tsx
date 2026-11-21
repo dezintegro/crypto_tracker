@@ -30,7 +30,7 @@ import type { ApiAccess, ImportState, ServerImport } from "./watchlistImport";
 import { formatMoment, formatUsd } from "./format";
 import { HOME_ROUTE } from "./dashboard/routes";
 import type { AddressesFocus } from "./dashboard/routes";
-import { entrySummary } from "./dashboard/rowModel";
+import { entrySummary, findEntry } from "./dashboard/rowModel";
 import { CopyAddress } from "./ui/CopyAddress";
 import { toast } from "./ui/toast";
 import { useDialog } from "./ui/useDialog";
@@ -80,7 +80,7 @@ export function AddressesModal({
     const entry =
       focus === "first"
         ? list.entries.find((candidate) => (candidate.wallet ?? "").trim() === "")
-        : list.entries.find((candidate) => candidate.address === focus);
+        : findEntry(list.entries, focus);
     return entry?.address;
     // Только при открытии: дальше фокус ведёт владелец.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -590,14 +590,10 @@ function EntryRow({
         )}
       </div>
 
-      <input
-        className="wallet-input"
+      <WalletInput
         value={entry.wallet ?? ""}
-        placeholder="ярлык Кошелька"
-        aria-label={`Ярлык Кошелька для ${entry.address}`}
-        data-label-for={entry.address}
-        data-tip="Ярлык подписывает Адрес и виден сразу, без похода в сеть"
-        onChange={(event) => onChange(setWallet(list, entry.family, entry.address, event.target.value))}
+        address={entry.address}
+        onCommit={(wallet) => onChange(setWallet(list, entry.family, entry.address, wallet))}
       />
 
       {showPerp ? (
@@ -642,6 +638,55 @@ function EntryRow({
         </button>
       )}
     </li>
+  );
+}
+
+/**
+ * Поле ярлыка правится черновиком и сохраняется, когда владелец из него
+ * выходит или жмёт Enter. Сохранять на каждую букву нельзя: setWallet
+ * обрезает пробелы — пробел между словами исчезал бы, едва набранный, —
+ * а «Отменить последнюю правку» откатывала бы одну букву.
+ */
+function WalletInput({
+  value,
+  address,
+  onCommit,
+}: {
+  value: string;
+  address: string;
+  onCommit: (wallet: string) => void;
+}) {
+  const [draft, setDraft] = useState(value);
+  // Ярлык поменялся снаружи — отменой правки или восстановлением из копии:
+  // черновик догоняет его.
+  const [seen, setSeen] = useState(value);
+  if (seen !== value) {
+    setSeen(value);
+    setDraft(value);
+  }
+  const commit = (): void => {
+    if (draft.trim() !== value) {
+      onCommit(draft);
+    }
+  };
+  return (
+    <input
+      className="wallet-input"
+      value={draft}
+      placeholder="ярлык Кошелька"
+      aria-label={`Ярлык Кошелька для ${address}`}
+      data-label-for={address}
+      data-tip="Ярлык подписывает Адрес и виден сразу, без похода в сеть"
+      onChange={(event) => setDraft(event.target.value)}
+      onBlur={commit}
+      onKeyDown={(event) => {
+        // Escape закрывает модалку раньше, чем поле успеет потерять фокус:
+        // ярлык сохраняется и тут, иначе набранное пропало бы.
+        if (event.key === "Enter" || event.key === "Escape") {
+          commit();
+        }
+      }}
+    />
   );
 }
 

@@ -1,4 +1,4 @@
-import { createContext, Fragment, useContext, useRef } from "react";
+import { createContext, Fragment, useContext, useEffect, useRef } from "react";
 import type { ReactNode, RefObject } from "react";
 import type { AddressRow, AssetPlace, AssetRow, Slice, SourceRow } from "@crypto-tracker/domain/slices";
 import { formatShare, formatUsd } from "../format";
@@ -46,11 +46,29 @@ const CloseRef = createContext<RefObject<HTMLAnchorElement | null> | undefined>(
  */
 export function Drawer({ target, slices }: { target: DrawerTarget; slices: DrawerSlices }) {
   const close = useRef<HTMLAnchorElement>(null);
+  const panel = useRef<HTMLElement>(null);
   useDialog(close);
+
+  // Переход между панелями внутри открытой — символ, крошка, строка хвоста —
+  // открывает новую панель сверху; нажатая ссылка исчезла, и фокус уходит
+  // на крестик, а не в никуда.
+  const key = JSON.stringify(target);
+  const first = useRef(true);
+  useEffect(() => {
+    if (first.current) {
+      first.current = false;
+      return;
+    }
+    if (panel.current !== null) {
+      panel.current.scrollTop = 0;
+    }
+    close.current?.focus();
+  }, [key]);
+
   return (
     <div className="drawer-root">
       <a className="scrim" href={HOME_ROUTE} aria-label="Закрыть панель" tabIndex={-1} />
-      <aside className="drawer" role="dialog" aria-modal="true" aria-label="Панель детализации">
+      <aside ref={panel} className="drawer" role="dialog" aria-modal="true" aria-label="Панель детализации">
         <CloseRef.Provider value={close}>
           <Body target={target} slices={slices} />
         </CloseRef.Provider>

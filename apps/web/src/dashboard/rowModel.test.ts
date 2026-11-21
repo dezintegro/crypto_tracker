@@ -7,6 +7,7 @@ import {
   assetIdentityByKey,
   assetSub,
   entrySummary,
+  findEntry,
   isDust,
   labelNudge,
   nameList,
@@ -246,8 +247,14 @@ describe("entrySummary", () => {
     expect(entrySummary(entry(EVM), rows)).toEqual({ valueUsd: 1048.32, sources: "Ethereum" });
   });
 
-  it("остальные семейства — точно", () => {
-    expect(entrySummary(entry("uqbmgi", undefined, "ton"), rows)).toBeUndefined();
-    expect(entrySummary(entry("UQBMgi", undefined, "ton"), rows)?.valueUsd).toBe(5);
+  it("bech32 в другом регистре — тот же Адрес", () => {
+    const btc = [addressRow({ address: "bc1qar0srrr7xfkvy5l643lydnw9re59gtzzwf5mdq", key: "b", valueUsd: 9, sources: [] })];
+    expect(entrySummary(entry("BC1QAR0SRRR7XFKVY5L643LYDNW9RE59GTZZWF5MDQ", undefined, "bitcoin"), btc)?.valueUsd).toBe(9);
+  });
+
+  it("findEntry находит Адрес Списка, записанный в Снимке иначе", () => {
+    const listed = entry(EVM, undefined, "evm");
+    expect(findEntry([listed], EVM.toLowerCase())).toBe(listed);
+    expect(findEntry([listed], "0xother")).toBeUndefined();
   });
 });
