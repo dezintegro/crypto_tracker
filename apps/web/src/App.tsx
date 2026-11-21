@@ -29,6 +29,8 @@ import { ADDRESSES_ROUTE, drawerRoute, parseDrawer } from "./dashboard/routes";
 import { kindTitle, shortAddress, sourceTitles } from "./dashboard/details";
 import { useTheme } from "./theme";
 import { useDashboardGapCheck } from "./dashboard/devChecks";
+import { Tooltip } from "./ui/Tooltip";
+import { Toaster } from "./ui/toast";
 import "./styles.css";
 
 const priceCache = createPriceCache();
@@ -66,7 +68,18 @@ function readingKey(list: Watchlist): string {
 /** Сколько ждать после правки Списка, прежде чем идти в сеть за новым Снимком. */
 const REFRESH_DEBOUNCE_MS = 400;
 
+/** Тултип и тост — по одному на страницу, над любым её состоянием. */
 export function App() {
+  return (
+    <>
+      <Portfolio />
+      <Tooltip />
+      <Toaster />
+    </>
+  );
+}
+
+function Portfolio() {
   const [snapshot, setSnapshot] = useState<Snapshot | undefined>(undefined);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | undefined>(undefined);
