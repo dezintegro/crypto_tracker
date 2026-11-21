@@ -608,7 +608,7 @@ a.row-main:hover .name,
   padding: 14px 0;
 }
 
-/* ─── страница Адресов ─── */
+/* ─── кнопки и ссылки ─── */
 
 .actions {
   display: flex;
@@ -616,7 +616,7 @@ a.row-main:hover .name,
   gap: 8px;
 }
 
-/* Ссылка на страницу Адресов выглядит кнопкой: действие то же самое. */
+/* Ссылка на модалку Адресов выглядит кнопкой: действие то же самое. */
 a.button {
   display: inline-flex;
   align-items: center;
@@ -645,10 +645,6 @@ a.button:hover {
   text-align: center;
 }
 
-.panel.wide {
-  margin-top: 16px;
-}
-
 .notes a {
   color: var(--accent);
 }
@@ -667,27 +663,118 @@ button.link:hover:not(:disabled) {
   text-decoration: underline;
 }
 
+/* «Убрать» — тихой ссылкой: краснеет только под курсором. */
+button.link.quiet {
+  color: var(--ink-dim);
+}
+
+button.link.quiet:hover:not(:disabled) {
+  color: var(--alert);
+  text-decoration: none;
+}
+
 button.danger {
   border-color: var(--alert);
   color: var(--alert);
 }
 
-.add-row {
+button.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  color: #fff;
+}
+
+button.primary:hover:not(:disabled) {
+  color: #fff;
+  filter: brightness(1.08);
+}
+
+/* ─── модалка Адресов ─── */
+
+.modal-root {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
   display: flex;
-  align-items: flex-end;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+}
+
+.modal {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  width: min(760px, 100%);
+  max-height: calc(100vh - 48px);
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  box-shadow: var(--shadow);
+  animation: modal-in 180ms ease-out;
+}
+
+@keyframes modal-in {
+  from {
+    transform: translateY(12px) scale(0.985);
+    opacity: 0;
+  }
+}
+
+.modal .head {
+  padding: 16px 16px 14px 22px;
+}
+
+.modal .head .now {
+  font-size: 16px;
+}
+
+.head-hint {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+  padding: 18px 22px 22px;
+}
+
+.modal-body .alert,
+.modal-body .hint,
+.modal-body .note {
+  margin: 0;
+}
+
+.modal-body .hint {
+  font-size: 12.5px;
+  color: var(--ink-dim);
+}
+
+/* Завести — одной строкой: Адрес, Семейство, Кошелёк, кнопка. */
+.add {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.add-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 110px 150px auto;
+  align-items: end;
   gap: 10px;
-  flex-wrap: wrap;
-  margin-top: 12px;
 }
 
 .field {
   display: flex;
   flex-direction: column;
   gap: 4px;
-}
-
-.field.grow {
-  flex: 1 1 320px;
+  min-width: 0;
 }
 
 .field span {
@@ -698,12 +785,17 @@ button.danger {
 .field input,
 .field select,
 .wallet-input {
+  min-width: 0;
   padding: 8px 10px;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: var(--panel);
   color: var(--ink);
   font: inherit;
+}
+
+.wallet-input::placeholder {
+  color: var(--ink-faint);
 }
 
 .field input:focus,
@@ -713,46 +805,141 @@ button.danger {
   outline-offset: -1px;
 }
 
+.group h3,
+.handover h3 {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 4px;
+  font-size: 13px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--ink-dim);
+}
+
+.group > p {
+  margin: 0;
+  font-size: 12px;
+  color: var(--ink-dim);
+}
+
 .entries {
-  margin: 12px 0 0;
+  margin: 8px 0 0;
   padding: 0;
   list-style: none;
 }
 
 .entries li {
-  display: flex;
+  display: grid;
+  /* Колонка тумблера постоянной ширины: у не-EVM строк его нет, а поле
+     ярлыка должно стоять на одной вертикали во всех группах. */
+  grid-template-columns: minmax(0, 1fr) 160px 7.5em auto;
   align-items: center;
-  gap: 10px;
-  padding: 8px 0;
-  border-top: 1px solid var(--line);
-  flex-wrap: wrap;
+  gap: 12px;
+  margin: 0 -6px;
+  padding: 9px 6px;
+  border-top: 1px solid var(--line-soft);
+  border-radius: 8px;
+  transition: background 120ms;
 }
 
 .entries li:first-child {
   border-top: none;
 }
 
+.entries li:hover {
+  background: var(--row-hover);
+}
+
 /* Адрес показывается целиком: это то, по чему владелец его и узнаёт. */
 .addr {
-  flex: 1 1 340px;
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  min-width: 0;
   font-size: 12.5px;
   word-break: break-all;
 }
 
+.addr .tag {
+  margin-left: 8px;
+}
+
+.addr small {
+  display: block;
+  margin-top: 2px;
+  color: var(--ink-dim);
+  font-size: 12px;
+  word-break: normal;
+}
+
 .wallet-input {
-  width: 150px;
-  padding: 5px 8px;
+  width: 100%;
+  padding: 6px 9px;
   font-size: 13px;
 }
 
-.perp,
-.switches label {
+/* Тумблер: перп-счёт у Адреса и перп-дексы в строке под Списком. */
+.switch {
+  position: relative;
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   color: var(--ink-dim);
   font-size: 13px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.switch input {
+  position: absolute;
+  width: 0;
+  height: 0;
+  opacity: 0;
+}
+
+.switch i {
+  position: relative;
+  width: 30px;
+  height: 18px;
+  border-radius: 9px;
+  background: var(--line);
+  transition: background 120ms;
+}
+
+.switch i::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--panel);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+  transition: transform 120ms;
+}
+
+.switch input:checked + i {
+  background: var(--accent);
+}
+
+.switch input:checked + i::after {
+  transform: translateX(12px);
+}
+
+.switch input:focus-visible + i {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/* Выключенный перп-счёт виден под курсором и при фокусе в строке:
+   visibility, а не display, — иначе колонка прыгала бы. */
+.switch.on-hover {
+  visibility: hidden;
+}
+
+.entries li:hover .switch.on-hover,
+.entries li:focus-within .switch.on-hover {
+  visibility: visible;
 }
 
 .confirm {
@@ -771,17 +958,87 @@ button.danger {
   color: var(--alert);
 }
 
-.switches li {
-  /* Не сетка .rows: в её первой колонке шириной в точку подпись переносилась
-     по словам («Lighter / Robinhood»). У переключателя колонок нет. */
-  display: block;
-  padding: 4px 0;
-  border: none;
+.perp-dexes {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
-.add .alert,
-.add .hint {
-  margin: 10px 0 0;
+.perp-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  font-size: 13px;
+  color: var(--ink-dim);
+}
+
+.handover {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.handover .add-row {
+  display: flex;
+}
+
+.modal-foot {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+  font-size: 12.5px;
+  color: var(--ink-dim);
+}
+
+.foot-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.foot-buttons {
+  display: flex;
+  gap: 8px;
+}
+
+.foot-buttons button {
+  padding: 6px 12px;
+  font-size: 13px;
+}
+
+.restore {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+@media (max-width: 640px) {
+  .add-row {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .entries li {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .entries .wallet-input {
+    grid-column: 1 / -1;
+  }
+
+  .modal-root {
+    padding: 12px;
+  }
+
+  .head-hint,
+  .modal .head .sep {
+    display: none;
+  }
 }
 
 .backup {
@@ -1394,6 +1651,7 @@ details.dust .dust-inner .place {
 
 button.copy {
   padding: 0;
+  text-align: left;
   border: none;
   border-bottom: 1px dashed var(--ink-faint);
   border-radius: 0;

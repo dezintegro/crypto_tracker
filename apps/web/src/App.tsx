@@ -7,7 +7,7 @@ import type { Snapshot } from "@crypto-tracker/domain/types";
 import { applyWatchlist, relabel } from "@crypto-tracker/domain/watchlist";
 import type { Watchlist } from "@crypto-tracker/domain/watchlist";
 import { config, isUsingExampleConfig, referenceOverrides } from "./config";
-import { AddressesPage } from "./AddressesPage";
+import { AddressesModal } from "./AddressesModal";
 import {
   loadPreviousWatchlist,
   loadServerImport,
@@ -25,7 +25,7 @@ import { BarWidget } from "./dashboard/BarWidget";
 import type { ShareRow } from "./dashboard/ShareWidget";
 import { Drawer } from "./dashboard/Drawer";
 import { ThemeToggle } from "./dashboard/ThemeToggle";
-import { ADDRESSES_ROUTE, addressesRoute, drawerRoute, parseDrawer } from "./dashboard/routes";
+import { ADDRESSES_ROUTE, addressesRoute, drawerRoute, parseAddresses, parseDrawer } from "./dashboard/routes";
 import { addressSub, addressTitle, assetIdentityByKey, assetSub, labelNudge, nameList, plural, sourceSub } from "./dashboard/rowModel";
 import { foldSources } from "./dashboard/fold";
 import { useNow } from "./ui/useNow";
@@ -190,24 +190,8 @@ function Portfolio() {
 
   const now = useNow();
 
-  if (route === ADDRESSES_ROUTE) {
-    return (
-      <AddressesPage
-        list={stored.list}
-        previous={previous}
-        dropped={stored.dropped}
-        canPersist={canPersist}
-        serverImport={serverImport}
-        onChange={changeWatchlist}
-        onImported={markImported}
-        onBack={() => {
-          window.location.hash = "#/";
-        }}
-      />
-    );
-  }
-
   const drawer = parseDrawer(route);
+  const addresses = parseAddresses(route);
 
   return (
     <div className="app" data-busy={isLoading} aria-busy={isLoading}>
@@ -357,6 +341,22 @@ function Portfolio() {
         </>
       )}
       </div>
+
+      {/* Модалка Адресов — поверх главной и вне колонки: зазоры колонки её не касаются.
+          Снимка может ещё не быть — тогда строки Адресов без стоимости. */}
+      {addresses !== undefined && (
+        <AddressesModal
+          list={stored.list}
+          previous={previous}
+          dropped={stored.dropped}
+          canPersist={canPersist}
+          serverImport={serverImport}
+          focus={addresses.focus}
+          rows={slices?.address.rows}
+          onChange={changeWatchlist}
+          onImported={markImported}
+        />
+      )}
     </div>
   );
 }
