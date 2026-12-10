@@ -265,3 +265,23 @@ describe("Robinhood Chain", () => {
     expect(keys.every((key) => key.startsWith("robinhood:"))).toBe(true);
   });
 });
+
+describe("перп-дексы по умолчанию", () => {
+  it("читаются все, как Сети, если файл не сказал иначе", () => {
+    expect(withReference({}).config.perpDexes).toEqual({
+      hyperliquid: true,
+      lighter: true,
+      "lighter-rh": true,
+    });
+  });
+
+  it("файл может выключить отдельную площадку и задать Адреса", () => {
+    const { config } = withReference({ perpDexes: { lighter: false, addresses: ["0x01"] } });
+    expect(config.perpDexes).toEqual({
+      hyperliquid: true,
+      lighter: false,
+      "lighter-rh": true,
+      addresses: ["0x01"],
+    });
+  });
+});

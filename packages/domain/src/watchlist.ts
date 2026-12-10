@@ -4,8 +4,7 @@ import { BECH32, BECH32M, decodeBech32, fromWords } from "./bech32";
 import { decodeSolanaAddress } from "./solanaAddress";
 import { tonRawAddress } from "./tonAddress";
 import { tronAddressHex } from "./tronAddress";
-import { PERP_DEX_IDS } from "./types";
-import type { Config, PerpDexId, Snapshot, WatchedAddress } from "./types";
+import type { Config, Snapshot, WatchedAddress } from "./types";
 
 /**
  * Список отслеживания — набор Адресов, которые владелец объявил своими
@@ -269,26 +268,18 @@ export type WatchedEntry = {
   perp?: boolean;
 };
 
+/**
+ * Список говорит, ЗА КЕМ следить, но не ГДЕ: какие Сети и перп-дексы
+ * спрашивать — техническая настройка из файла (по умолчанию — все).
+ * Раньше Список хранил галочки перп-дексов; такой Список читается,
+ * а поле perpDexes в нём просто игнорируется.
+ */
 export type Watchlist = {
   entries: WatchedEntry[];
-  perpDexes: Record<PerpDexId, boolean>;
 };
-
-/**
- * Флаги перп-дексов из чего угодно: всё, кроме явного true, — выключено.
- * Старый Список, сохранённый до появления очередного декса, флага не несёт,
- * и это значит «не включали», а не «нечитаемая запись».
- */
-function perpDexFlags(source: Partial<Record<PerpDexId, unknown>> | undefined): Record<PerpDexId, boolean> {
-  return Object.fromEntries(PERP_DEX_IDS.map((dex) => [dex, source?.[dex] === true])) as Record<
-    PerpDexId,
-    boolean
-  >;
-}
 
 export const EMPTY_WATCHLIST: Watchlist = {
   entries: [],
-  perpDexes: perpDexFlags(undefined),
 };
 
 export type Added = { ok: true; list: Watchlist } | { ok: false; reason: string };
@@ -390,14 +381,6 @@ export function setPerp(
   );
 }
 
-export function setPerpDex(
-  list: Watchlist,
-  dex: PerpDexId,
-  enabled: boolean,
-): Watchlist {
-  return { ...list, perpDexes: { ...list.perpDexes, [dex]: enabled } };
-}
-
 /**
  * Доклеивает к Списку записи из другого Списка — восстановление из копии.
  *
@@ -448,6 +431,8 @@ function watchedOf(list: Watchlist, family: Family): WatchedAddress[] {
  */
 export function applyWatchlist(base: Config, list: Watchlist): Config {
   const marked = list.entries.filter((entry) => entry.family === "evm" && entry.perp === true);
+  // Набор площадок — из файла; Адреса для них — только из Списка.
+  const { addresses: _fromFile, ...perpDexFlags } = base.perpDexes ?? {};
 
   return {
     ...base,
@@ -457,7 +442,7 @@ export function applyWatchlist(base: Config, list: Watchlist): Config {
     solanaAddresses: watchedOf(list, "solana"),
     tonAddresses: watchedOf(list, "ton"),
     perpDexes: {
-      ...list.perpDexes,
+      ...perpDexFlags,
       // Ни одной отметки — перебор всех EVM-Адресов: безопасное умолчание,
       // при котором переезд средств не требует правки Списка.
       ...(marked.length === 0 ? {} : { addresses: marked.map((entry) => entry.address) }),
@@ -511,10 +496,7 @@ export function watchlistFromConfig(config: Config): Watchlist {
     }
   }
 
-  return {
-    entries,
-    perpDexes: perpDexFlags(config.perpDexes),
-  };
+  return { entries };
 }
 
 // ─────────── хранение ───────────
@@ -544,7 +526,7 @@ export function decodeWatchlist(raw: string): { list: Watchlist; dropped: string
     return undefined;
   }
 
-  const source = parsed as { entries: unknown[]; perpDexes?: Partial<Record<PerpDexId, unknown>> };
+  const source = parsed as { entries: unknown[] };
   const entries: WatchedEntry[] = [];
   const dropped: string[] = [];
 
@@ -564,10 +546,7 @@ export function decodeWatchlist(raw: string): { list: Watchlist; dropped: string
   }
 
   return {
-    list: {
-      entries,
-      perpDexes: perpDexFlags(source.perpDexes),
-    },
+    list: { entries },
     dropped,
   };
 }

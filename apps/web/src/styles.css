@@ -877,7 +877,7 @@ button.primary:hover:not(:disabled) {
   font-size: 13px;
 }
 
-/* Тумблер: перп-счёт у Адреса и перп-дексы в строке под Списком. */
+/* Тумблер: перп-счёт у Адреса. */
 .switch {
   position: relative;
   display: inline-flex;
@@ -965,10 +965,7 @@ button.primary:hover:not(:disabled) {
 }
 
 .perp-row {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 10px 18px;
+  margin: 0;
   font-size: 13px;
   color: var(--ink-dim);
 }

@@ -2152,7 +2152,8 @@ describe("Lighter Robinhood", () => {
   const onlyRobinhood: Config = {
     evmAddresses: config.evmAddresses,
     networks: [],
-    perpDexes: { "lighter-rh": true },
+    // Явно: справочник включает все площадки, а тест — про одну.
+    perpDexes: { hyperliquid: false, lighter: false, "lighter-rh": true },
   };
 
   function accountWith(asset_id: number, symbol: string, margin: string) {
@@ -2295,6 +2296,24 @@ describe("Lighter Robinhood", () => {
 });
 
 describe("перп-дексы вместе", () => {
+  it("без единого EVM-Адреса не спрашиваются и Полноту не портят", async () => {
+    // Перп-дексы теперь включены всегда, как Сети. Владелец, который следит
+    // только за биткоином, не должен видеть три не ответивших Источника.
+    const snapshot = await buildSnapshot(
+      {
+        evmAddresses: [],
+        networks: [],
+        perpDexes: { hyperliquid: true, lighter: true, "lighter-rh": true },
+      },
+      fakeTransport({ [PRICES]: {} }),
+      noWait,
+    );
+
+    expect(snapshot.unavailableSources).toEqual([]);
+    expect(snapshot.holdings).toEqual([]);
+  });
+
+
   const bothPerpDexes: Config = {
     evmAddresses: config.evmAddresses,
     networks: [],

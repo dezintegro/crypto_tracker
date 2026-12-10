@@ -12,11 +12,11 @@ import {
   mergeWatchlists,
   removeAddress,
   setPerp,
-  setPerpDex,
   setWallet,
 } from "@crypto-tracker/domain/watchlist";
 import { SOURCE_TITLES } from "@crypto-tracker/domain/sources";
 import { PERP_DEX_IDS } from "@crypto-tracker/domain/types";
+import { config } from "./config";
 import type { AddressRow } from "@crypto-tracker/domain/slices";
 import type { Family, WatchedEntry, Watchlist } from "@crypto-tracker/domain/watchlist";
 import {
@@ -124,7 +124,7 @@ export function AddressesModal({
 
           <Entries list={list} rows={rows} onChange={onChange} />
 
-          <PerpDexes list={list} onChange={onChange} />
+          <PerpDexes list={list} />
 
           <Handover list={list} serverImport={serverImport} onImported={onImported} />
 
@@ -448,7 +448,7 @@ function Footer({
               setReport(undefined);
               setFailed(false);
             }}
-            placeholder={'{"entries":[…],"perpDexes":{…}}'}
+            placeholder={'{"entries":[…]}'}
           />
           <button type="button" onClick={restore} disabled={draft.trim() === ""}>
             Восстановить из копии
@@ -465,41 +465,33 @@ function Footer({
   );
 }
 
-/** Перп-дексы одной строкой: тумблер на площадку. */
-function PerpDexes({ list, onChange }: { list: Watchlist; onChange: (list: Watchlist) => void }) {
+/**
+ * Перп-дексы включены всегда, как Сети: тумблеров нет, набор площадок —
+ * из справочника (файл может выключить отдельную, ADR-0013). Список решает
+ * только, по каким EVM-Адресам их спрашивать.
+ */
+function PerpDexes({ list }: { list: Watchlist }) {
   const marked = list.entries.filter((entry) => entry.family === "evm" && entry.perp === true);
   const evmCount = list.entries.filter((entry) => entry.family === "evm").length;
-  const enabled = PERP_DEX_IDS.some((dex) => list.perpDexes[dex]);
+  const titles = PERP_DEX_IDS.filter((dex) => config.perpDexes?.[dex] === true).map(
+    (dex) => SOURCE_TITLES[dex],
+  );
 
   return (
     <div className="perp-dexes">
-      <div className="perp-row">
-        <span>Перп-дексы без ключей:</span>
-        {PERP_DEX_IDS.map((dex) => (
-          <label key={dex} className="switch" data-tip="Читается по EVM-Адресам с отметкой «перп-счёт»">
-            <input
-              type="checkbox"
-              checked={list.perpDexes[dex]}
-              onChange={(event) => onChange(setPerpDex(list, dex, event.target.checked))}
-            />
-            <i aria-hidden="true" />
-            {SOURCE_TITLES[dex]}
-          </label>
-        ))}
-      </div>
-
-      {enabled && (
+      <p className="perp-row">
+        {titles.length === 0
+          ? "Все перп-дексы выключены в файле конфигурации."
+          : `Перп-дексы без ключей: ${titles.join(", ")}.`}
+      </p>
+      {titles.length > 0 && (
         <p className="hint">
-          {marked.length > 0
-            ? `Спрашиваются по отмеченным Адресам: ${marked.length} из ${evmCount}.`
-            : `Ни один Адрес не отмечен — спрашиваются все EVM-Адреса (${evmCount}). ` +
-              `Счёт на перп-дексе обычно привязан к одному, и отметка экономит запросы.`}
-        </p>
-      )}
-      {enabled && evmCount === 0 && (
-        <p className="alert" role="alert">
-          Перп-декс включён, но ни одного EVM-Адреса в Списке нет: Источник попадёт в число
-          не ответивших.
+          {evmCount === 0
+            ? "EVM-Адресов в Списке нет — спрашивать не о ком."
+            : marked.length > 0
+              ? `Спрашиваются по отмеченным Адресам: ${marked.length} из ${evmCount}.`
+              : `Ни один Адрес не отмечен — спрашиваются все EVM-Адреса (${evmCount}). ` +
+                `Счёт на перп-дексе обычно привязан к одному, и отметка экономит запросы.`}
         </p>
       )}
     </div>
@@ -516,7 +508,7 @@ function Entries({
   rows: AddressRow[] | undefined;
   onChange: (list: Watchlist) => void;
 }) {
-  const perpEnabled = PERP_DEX_IDS.some((dex) => list.perpDexes[dex]);
+  const perpEnabled = PERP_DEX_IDS.some((dex) => config.perpDexes?.[dex] === true);
 
   if (list.entries.length === 0) {
     return <p className="empty">Адресов пока нет — заведите первый выше.</p>;

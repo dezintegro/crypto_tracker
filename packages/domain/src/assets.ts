@@ -1,4 +1,5 @@
-import type { Config, NetworkConfig, SolanaTokenAsset, TokenAsset } from "./types";
+import { PERP_DEX_IDS } from "./types";
+import type { Config, NetworkConfig, PerpDexId, SolanaTokenAsset, TokenAsset } from "./types";
 
 /**
  * Выверенные справочные данные приложения: Сети, их узлы и состав
@@ -644,6 +645,11 @@ export const stableSymbols: string[] = ["USDC", "USDT", "USDT0", "USDH", "USDE",
  */
 export type PersonalConfig = Partial<Config>;
 
+const ALL_PERP_DEXES = Object.fromEntries(PERP_DEX_IDS.map((dex) => [dex, true])) as Record<
+  PerpDexId,
+  boolean
+>;
+
 /** Справочная таблица и её человеческое название — для честного отчёта о подмене. */
 const REFERENCE = [
   ["networks", "Сети"],
@@ -676,6 +682,10 @@ export function withReference(personal: PersonalConfig): {
       solanaTokens: personal.solanaTokens ?? solanaTokens,
       tonTokens: personal.tonTokens ?? tonTokens,
       stableSymbols: personal.stableSymbols ?? stableSymbols,
+      // Перп-дексы читаются все, как Сети: площадку, которую забыли включить,
+      // трекер пропустил бы молча вместе с деньгами на ней. Файл может
+      // выключить отдельную площадку явным false.
+      perpDexes: { ...ALL_PERP_DEXES, ...personal.perpDexes },
     },
     overrides: REFERENCE.filter(([field]) => personal[field] !== undefined).map(([, title]) => title),
   };
