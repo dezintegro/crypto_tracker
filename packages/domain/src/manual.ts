@@ -43,10 +43,16 @@ function manualAsset(
   };
 }
 
+/**
+ * Справочник ручных Активов для остатков на бирже. Знаки здесь — запас
+ * точности, который показывает биржа, а не знаки контракта: у BTC на Bybit
+ * встречается девять знаков после запятой, поэтому у ручного BTC их
+ * двенадцать. Идентификаторы цен проверены живыми запросами к CoinGecko.
+ */
 const MANUAL_ASSET_CATALOG = {
   btc: {
     title: "Bitcoin",
-    asset: manualAsset("coin:bitcoin", "BTC", 8, false, "bitcoin", "BTC"),
+    asset: manualAsset("coin:bitcoin", "BTC", 12, false, "bitcoin", "BTC"),
   },
   eth: {
     title: "Ethereum",
@@ -83,6 +89,58 @@ const MANUAL_ASSET_CATALOG = {
   hype: {
     title: "Hyperliquid",
     asset: manualAsset("coin:hyperliquid", "HYPE", 18, false, "hyperliquid", "HYPE"),
+  },
+  pump: {
+    title: "Pump",
+    asset: manualAsset("manual:pump", "PUMP", 18, false, "pump-fun"),
+  },
+  wld: {
+    title: "Worldcoin",
+    asset: manualAsset("manual:wld", "WLD", 18, false, "worldcoin-wld"),
+  },
+  pepe: {
+    title: "Pepe",
+    asset: manualAsset("manual:pepe", "PEPE", 18, false, "pepe"),
+  },
+  ondo: {
+    title: "Ondo",
+    asset: manualAsset("manual:ondo", "ONDO", 18, false, "ondo-finance"),
+  },
+  virtual: {
+    title: "Virtuals Protocol",
+    asset: manualAsset("manual:virtual", "VIRTUAL", 18, false, "virtual-protocol"),
+  },
+  ena: {
+    title: "Ethena",
+    asset: manualAsset("manual:ena", "ENA", 18, false, "ethena"),
+  },
+  plume: {
+    title: "Plume Network",
+    asset: manualAsset("manual:plume", "PLUME", 18, false, "plume"),
+  },
+  pengu: {
+    title: "Pudgy Penguins",
+    asset: manualAsset("manual:pengu", "PENGU", 18, false, "pudgy-penguins"),
+  },
+  tac: {
+    title: "TAC",
+    asset: manualAsset("manual:tac", "TAC", 18, false, "tac"),
+  },
+  hbar: {
+    title: "Hedera",
+    asset: manualAsset("manual:hbar", "HBAR", 18, false, "hedera-hashgraph"),
+  },
+  yb: {
+    title: "YieldBasis",
+    asset: manualAsset("manual:yb", "YB", 18, false, "yield-basis"),
+  },
+  render: {
+    title: "Render",
+    asset: manualAsset("manual:render", "RENDER", 18, false, "render-token"),
+  },
+  xpl: {
+    title: "Plasma",
+    asset: manualAsset("manual:xpl", "XPL", 18, false, "plasma"),
   },
 } as const;
 

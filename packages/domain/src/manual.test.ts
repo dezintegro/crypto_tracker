@@ -46,8 +46,12 @@ describe("проверка ручного остатка", () => {
     expect(normalizeManualDraft({ source: "Наличные", kind: "usd", amount: "abc" }).ok).toBe(false);
     expect(normalizeManualDraft({ source: "Наличные", kind: "usd", amount: "10.123" }).ok).toBe(false);
     expect(
-      normalizeManualDraft({ source: "Bybit", kind: "asset", asset: "btc", amount: "0.123456789" }).ok,
+      normalizeManualDraft({ source: "Bybit", kind: "asset", asset: "btc", amount: "0.1234567890123" }).ok,
     ).toBe(false);
+    // Девять знаков после запятой у BTC с биржи — нормальный ввод.
+    expect(
+      normalizeManualDraft({ source: "Bybit", kind: "asset", asset: "btc", amount: "0.050980968" }).ok,
+    ).toBe(true);
   });
 
   it("не даёт завести один Источник и один Актив дважды", () => {
@@ -156,7 +160,7 @@ describe("ручные остатки в Снимке", () => {
     const bybit = snapshot.holdings.find((holding) => holding.sourceTitle === "Bybit")!;
     expect(bybit.sourceKind).toBe("manual");
     expect(bybit.asset.symbol).toBe("BTC");
-    expect(bybit.amount).toBe(25_000_000n);
+    expect(bybit.amount).toBe(250_000_000_000n);
     expect(bybit.valueUsd).toBe(5000);
   });
 
