@@ -5,7 +5,7 @@ import type { AddressRow, StabilitySlice } from "@crypto-tracker/domain/slices";
 import type { Snapshot } from "@crypto-tracker/domain/types";
 import { applyWatchlist, relabel } from "@crypto-tracker/domain/watchlist";
 import type { Watchlist } from "@crypto-tracker/domain/watchlist";
-import { config, isUsingExampleConfig, referenceOverrides } from "./config";
+import { config, isPagesBuild, isUsingExampleConfig, referenceOverrides } from "./config";
 import { AddressesModal } from "./AddressesModal";
 import {
   loadPreviousWatchlist,
@@ -15,6 +15,12 @@ import {
   saveWatchlist,
 } from "./watchlistStore";
 import type { ServerImport } from "./watchlistImport";
+import { loadKeys, normalizeKeys, saveKeys } from "./keyStore";
+import type { BrowserKeys } from "./keyStore";
+import { applyTransfer, isImportRoute, readTransferLink } from "./transferLink";
+import type { TransferLinkData } from "./transferLink";
+import { ImportDialog } from "./ImportDialog";
+import type { ImportDialogState, ImportOutcome } from "./ImportDialog";
 import { httpTransport } from "./transport";
 import { formatAgo, formatShare, formatSnapshotMoment, formatUsd } from "./format";
 import { TotalCard } from "./dashboard/TotalCard";
@@ -24,7 +30,7 @@ import { BarWidget } from "./dashboard/BarWidget";
 import type { ShareRow } from "./dashboard/ShareWidget";
 import { Drawer } from "./dashboard/Drawer";
 import { ThemeToggle } from "./dashboard/ThemeToggle";
-import { ADDRESSES_ROUTE, addressesRoute, drawerRoute, parseAddresses, parseDrawer } from "./dashboard/routes";
+import { ADDRESSES_ROUTE, HOME_ROUTE, addressesRoute, drawerRoute, parseAddresses, parseDrawer } from "./dashboard/routes";
 import { addressSub, addressTitle, assetIdentityByKey, assetSub, labelNudge, nameList, plural, sourceSub } from "./dashboard/rowModel";
 import { foldSources } from "./dashboard/fold";
 import { useNow } from "./ui/useNow";
@@ -42,14 +48,20 @@ const priceCache = createPriceCache();
  * экранов был бы дороже самой задачи, а хэш переживает перезагрузку
  * и работает без сервера.
  */
-function useRoute(): string {
+function useRoute(): [string, (hash: string) => void] {
   const [hash, setHash] = useState(() => window.location.hash);
   useEffect(() => {
     const listen = (): void => setHash(window.location.hash);
     window.addEventListener("hashchange", listen);
     return () => window.removeEventListener("hashchange", listen);
   }, []);
-  return hash;
+  // replaceState, а не location.hash: данные ссылки переноса не должны
+  // остаться ни в адресной строке, ни в истории браузера.
+  const replace = useCallback((next: string) => {
+    window.history.replaceState(null, "", next);
+    setHash(next);
+  }, []);
+  return [hash, replace];
 }
 
 /**
@@ -81,11 +93,15 @@ function Portfolio() {
   const [snapshot, setSnapshot] = useState<Snapshot | undefined>(undefined);
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | undefined>(undefined);
-  const route = useRoute();
+  const [route, replaceRoute] = useRoute();
   const [theme, setTheme] = useTheme();
 
   const [stored, setStored] = useState(() => loadWatchlist(config));
   const [canPersist, setCanPersist] = useState(true);
+  const [keys, setKeys] = useState<BrowserKeys>(() => loadKeys());
+  const [transfer, setTransfer] = useState<ImportDialogState | undefined>(undefined);
+  const handledImport = useRef<string | undefined>(undefined);
+  const importRequest = useRef(0);
   // Список до последней правки: неверное движение отменяется, а не
   // восстанавливается по памяти.
   const [previous, setPrevious] = useState<Watchlist | undefined>(() => loadPreviousWatchlist());
@@ -133,11 +149,21 @@ function Portfolio() {
 
   // Правка Списка сама пересобирает Снимок: сумма отвечает тому Списку,
   // который виден, а не тому, который был при загрузке страницы.
-  const key = readingKey(stored.list);
+  // Смена ключа пересобирает его сразу, без паузы: это действие владельца,
+  // и эффект ключа должен быть виден, как после кнопки «Обновить».
+  const listKey = readingKey(stored.list);
+  const keysKey = JSON.stringify(normalizeKeys(keys));
+  const seenKeys = useRef<{ list: string; keys: string } | undefined>(undefined);
   useEffect(() => {
-    const timer = window.setTimeout(() => void refresh(), REFRESH_DEBOUNCE_MS);
+    const previousSeen = seenKeys.current;
+    const keysChanged = previousSeen !== undefined && previousSeen.keys !== keysKey;
+    seenKeys.current = { list: listKey, keys: keysKey };
+    const timer = window.setTimeout(
+      () => void refresh(keysChanged ? { manual: true } : {}),
+      keysChanged ? 0 : REFRESH_DEBOUNCE_MS,
+    );
     return () => window.clearTimeout(timer);
-  }, [refresh, key]);
+  }, [refresh, listKey, keysKey]);
 
   const changeWatchlist = useCallback((list: Watchlist) => {
     setStored((was) => {
@@ -146,6 +172,67 @@ function Portfolio() {
     });
     setCanPersist(saveWatchlist(list));
   }, []);
+
+  const changeKeys = useCallback((next: BrowserKeys): boolean => {
+    const cleaned = normalizeKeys(next);
+    if (!saveKeys(cleaned)) {
+      return false;
+    }
+    // Цены могли прийти под старым ключом (или без него): после смены ключа
+    // их надо переспросить, иначе пересборка не покажет никакого эффекта.
+    priceCache.clear();
+    setKeys(cleaned);
+    return true;
+  }, []);
+
+  const acceptTransfer = useCallback(
+    (data: TransferLinkData): ImportOutcome => {
+      const applied = applyTransfer(stored.list, keys, data);
+      changeWatchlist(applied.list);
+      let keysFailed = false;
+      if (applied.keysChanged) {
+        if (saveKeys(applied.keys)) {
+          priceCache.clear();
+          setKeys(applied.keys);
+        } else {
+          keysFailed = true;
+        }
+      }
+      return {
+        added: applied.added,
+        known: applied.known,
+        replacedKeys: applied.replacedKeys,
+        keysFailed,
+      };
+    },
+    [stored.list, keys, changeWatchlist],
+  );
+
+  // Ссылка переноса приходит хэшем. Адресная строка очищается ДО разбора
+  // и до любого ответа владельца: данные не должны попасть в закладки.
+  // Разбор сразу и при загрузке, и при смене # на уже открытой странице.
+  useEffect(() => {
+    if (!isImportRoute(route)) {
+      handledImport.current = undefined;
+      return;
+    }
+    if (handledImport.current === route) {
+      return;
+    }
+    handledImport.current = route;
+    replaceRoute(HOME_ROUTE);
+    const request = (importRequest.current += 1);
+    void readTransferLink(route).then((result) => {
+      if (request !== importRequest.current) {
+        return;
+      }
+      if (!result.ok) {
+        setTransfer({ kind: result.reason });
+        return;
+      }
+      setTransfer({ kind: "confirm", data: result.data });
+    });
+  }, [route, replaceRoute]);
 
   const markImported = useCallback((mark: ServerImport) => {
     saveServerImport(mark);
@@ -228,7 +315,9 @@ function Portfolio() {
           <p className="note">
             Ни одного Адреса не отслеживается.{" "}
             <a href={ADDRESSES_ROUTE}>Заведите Адрес</a>, чтобы было что считать.
-            {isUsingExampleConfig && " Файл конфигурации сейчас — пример из репозитория."}
+            {isUsingExampleConfig &&
+              !isPagesBuild &&
+              " Файл конфигурации сейчас — пример из репозитория."}
           </p>
         )}
 
@@ -346,10 +435,24 @@ function Portfolio() {
           dropped={stored.dropped}
           canPersist={canPersist}
           serverImport={serverImport}
+          keys={keys}
           focus={addresses.focus}
           rows={slices?.address.rows}
           onChange={changeWatchlist}
+          onKeysChange={changeKeys}
           onImported={markImported}
+        />
+      )}
+
+      {transfer !== undefined && (
+        <ImportDialog
+          state={transfer}
+          currentKeys={keys}
+          onAccept={(data) => {
+            const outcome = acceptTransfer(data);
+            setTransfer({ kind: "result", data, outcome });
+          }}
+          onClose={() => setTransfer(undefined)}
         />
       )}
     </div>

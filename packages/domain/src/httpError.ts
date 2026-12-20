@@ -12,8 +12,8 @@ export class HttpError extends Error {
   /** Разобранное тело ответа, если оно было; иначе текст или undefined. */
   readonly body: unknown;
 
-  constructor(url: string, status: number, body: unknown) {
-    super(`Запрос к ${url} завершился со статусом ${status}`);
+  constructor(url: string, status: number, body: unknown, message?: string) {
+    super(message ?? `Запрос к ${url} завершился со статусом ${status}`);
     this.name = "HttpError";
     this.status = status;
     this.body = body;

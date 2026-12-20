@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, RefObject } from "react";
 import {
   FAMILIES,
@@ -34,6 +34,15 @@ import { entrySummary, findEntry } from "./dashboard/rowModel";
 import { CopyAddress } from "./ui/CopyAddress";
 import { toast } from "./ui/toast";
 import { useDialog } from "./ui/useDialog";
+import {
+  KEY_NAMES,
+  KEY_TITLES,
+  normalizeKey,
+  presentKeyNames,
+  setBrowserKey,
+} from "./keyStore";
+import type { BrowserKeys, KeyName } from "./keyStore";
+import { createTransferLink } from "./transferLink";
 
 /**
  * Модалка ведения Списка отслеживания поверх главной. Адреса владельца —
@@ -51,9 +60,11 @@ export function AddressesModal({
   dropped,
   canPersist,
   serverImport,
+  keys,
   focus,
   rows,
   onChange,
+  onKeysChange,
   onImported,
 }: {
   list: Watchlist;
@@ -63,11 +74,15 @@ export function AddressesModal({
   canPersist: boolean;
   /** Отметка о состоявшемся переезде Списка на сервер, если он был. */
   serverImport: ServerImport | undefined;
+  /** Ключи CoinGecko и toncenter, введённые в этом браузере. */
+  keys: BrowserKeys;
   /** Куда поставить фокус: в первое пустое поле ярлыка или в поле этого Адреса. */
   focus: AddressesFocus | undefined;
   /** Строки разреза по Адресу: стоимость и Источники под каждым Адресом. */
   rows: AddressRow[] | undefined;
   onChange: (list: Watchlist) => void;
+  /** Ложь — ключ не сохранился (хранилище недоступно), это надо сказать владельцу. */
+  onKeysChange: (keys: BrowserKeys) => boolean;
   onImported: (mark: ServerImport) => void;
 }) {
   const close = useRef<HTMLAnchorElement>(null);
@@ -126,9 +141,17 @@ export function AddressesModal({
 
           <PerpDexes list={list} />
 
+          <Keys keys={keys} onChange={onKeysChange} />
+
           <Handover list={list} serverImport={serverImport} onImported={onImported} />
 
-          <Footer list={list} previous={previous} serverImport={serverImport} onChange={onChange} />
+          <Footer
+            list={list}
+            previous={previous}
+            serverImport={serverImport}
+            keys={keys}
+            onChange={onChange}
+          />
         </div>
       </div>
     </div>
@@ -356,23 +379,51 @@ function Footer({
   list,
   previous,
   serverImport,
+  keys,
   onChange,
 }: {
   list: Watchlist;
   previous: Watchlist | undefined;
   serverImport: ServerImport | undefined;
+  keys: BrowserKeys;
   onChange: (list: Watchlist) => void;
 }) {
-  const [open, setOpen] = useState<"copy" | "restore" | undefined>(undefined);
+  const [open, setOpen] = useState<"copy" | "restore" | "link" | undefined>(undefined);
   const [draft, setDraft] = useState("");
   const [report, setReport] = useState<string | undefined>(undefined);
   const [failed, setFailed] = useState(false);
+  const [withKeys, setWithKeys] = useState(false);
+  const [link, setLink] = useState<{ url: string; withKeys: boolean } | undefined>(undefined);
+  const hasKeys = presentKeyNames(keys).length > 0;
+  const includeKeys = withKeys && hasKeys;
+
+  useEffect(() => {
+    if (!hasKeys) {
+      setWithKeys(false);
+    }
+  }, [hasKeys]);
 
   const takeCopy = (): void => {
     setOpen("copy");
     const clipboard = navigator.clipboard as Clipboard | undefined;
     clipboard?.writeText(encodeWatchlist(list)).then(
       () => toast("Копия Списка в буфере"),
+      () => undefined,
+    );
+  };
+
+  const takeLink = async (): Promise<void> => {
+    const targetWithKeys = includeKeys;
+    const url = await createTransferLink(
+      `${window.location.origin}${window.location.pathname}`,
+      list,
+      targetWithKeys ? keys : undefined,
+    );
+    setOpen("link");
+    setLink({ url, withKeys: targetWithKeys });
+    const clipboard = navigator.clipboard as Clipboard | undefined;
+    clipboard?.writeText(url).then(
+      () => toast("Ссылка скопирована"),
       () => undefined,
     );
   };
@@ -423,6 +474,32 @@ function Footer({
           <button type="button" onClick={takeCopy} data-tip="Скопировать Список текстом|k:Переносит Список между браузерами">
             Снять копию
           </button>
+          <span className="transfer-cell">
+            <button
+              type="button"
+              onClick={() => void takeLink()}
+              data-tip="Ссылка переносит Список на другое устройство|k:Открыть её там и подтвердить"
+            >
+              Ссылка для переноса
+            </button>
+            <label
+              className="check"
+              data-disabled={!hasKeys}
+              data-tip={
+                hasKeys
+                  ? "Добавить в ссылку ключи CoinGecko и toncenter"
+                  : "Ключей нет — добавлять в ссылку нечего"
+              }
+            >
+              <input
+                type="checkbox"
+                checked={includeKeys}
+                disabled={!hasKeys}
+                onChange={(event) => setWithKeys(event.target.checked)}
+              />
+              с ключами
+            </label>
+          </span>
           <button
             type="button"
             onClick={() => setOpen(open === "restore" ? undefined : "restore")}
@@ -434,6 +511,23 @@ function Footer({
       </div>
 
       {open === "copy" && <textarea className="backup" readOnly rows={3} value={encodeWatchlist(list)} />}
+
+      {open === "link" && link !== undefined && (
+        <>
+          <textarea
+            className="backup"
+            readOnly
+            rows={3}
+            value={link.url}
+            aria-label="Ссылка для переноса Списка"
+          />
+          {link.withKeys && (
+            <p className="alert" role="alert">
+              Ссылка с ключами — секрет: пересылайте только себе.
+            </p>
+          )}
+        </>
+      )}
 
       {open === "restore" && (
         <div className="restore">
@@ -459,6 +553,124 @@ function Footer({
       {report !== undefined && (
         <p className={failed ? "alert" : "hint"} role={failed ? "alert" : undefined}>
           {report}
+        </p>
+      )}
+    </div>
+  );
+}
+
+const KEY_HELP: Record<KeyName, { what: string; where: string; href: string }> = {
+  coingecko: {
+    what: "цены без общего лимита по IP",
+    where: "CoinGecko Demo API key",
+    href: "https://www.coingecko.com/en/developers/dashboard",
+  },
+  toncenter: {
+    what: "TON: 10 запросов в секунду вместо одного",
+    where: "бот @tonapibot в Telegram",
+    href: "https://t.me/tonapibot",
+  },
+};
+
+/**
+ * Ключи CoinGecko и toncenter вводятся здесь, а не вшиваются в сборку:
+ * сборка для Pages публична, и ключей в ней быть не должно. Сохранение
+ * и удаление сразу запускает пересборку Снимка наверху (App), поэтому владелец
+ * видит эффект, не нажимая «Обновить» сам.
+ */
+function Keys({
+  keys,
+  onChange,
+}: {
+  keys: BrowserKeys;
+  onChange: (keys: BrowserKeys) => boolean;
+}) {
+  return (
+    <section className="keys">
+      <h3>Ключи</h3>
+      {KEY_NAMES.map((name) => (
+        <KeyRow key={name} name={name} keys={keys} value={keys[name]} onChange={onChange} />
+      ))}
+      <p className="hint">Ключи хранятся только в этом браузере</p>
+    </section>
+  );
+}
+
+function KeyRow({
+  name,
+  keys,
+  value,
+  onChange,
+}: {
+  name: KeyName;
+  keys: BrowserKeys;
+  value: string | undefined;
+  onChange: (keys: BrowserKeys) => boolean;
+}) {
+  const [draft, setDraft] = useState("");
+  const [error, setError] = useState<string | undefined>(undefined);
+  const help = KEY_HELP[name];
+
+  const save = (event: FormEvent): void => {
+    event.preventDefault();
+    if (normalizeKey(draft) === undefined) {
+      return;
+    }
+    if (!onChange(setBrowserKey(keys, name, draft))) {
+      setError("Не удалось сохранить ключ: браузер не даёт сохранить данные сайта. Ключ не сохранён.");
+      return;
+    }
+    setDraft("");
+    setError(undefined);
+  };
+
+  const remove = (): void => {
+    if (!onChange(setBrowserKey(keys, name, ""))) {
+      setError("Не удалось убрать ключ: браузер не даёт сохранить данные сайта. Ключ остался.");
+      return;
+    }
+    setError(undefined);
+  };
+
+  return (
+    <div className="key-row">
+      <div className="key-info">
+        <div className="key-name">{KEY_TITLES[name]}</div>
+        <p className="hint">
+          {help.what} — <a href={help.href} target="_blank" rel="noreferrer">{help.where}</a>
+        </p>
+      </div>
+
+      {value === undefined ? (
+        <form className="key-form" onSubmit={save}>
+          <input
+            type="password"
+            value={draft}
+            aria-label={`Ключ ${KEY_TITLES[name]}`}
+            placeholder="вставьте ключ"
+            autoComplete="off"
+            spellCheck={false}
+            onChange={(event) => {
+              setDraft(event.target.value);
+              setError(undefined);
+            }}
+          />
+          <button type="submit" disabled={draft.trim() === ""}>
+            Сохранить
+          </button>
+        </form>
+      ) : (
+        <span className="key-value">
+          задан, …{value.slice(-4)}
+          <button type="button" onClick={remove}>
+            Убрать
+          </button>
+        </span>
+      )}
+
+      {error !== undefined && (
+        <p className="alert" role="alert">
+          {error}
         </p>
       )}
     </div>

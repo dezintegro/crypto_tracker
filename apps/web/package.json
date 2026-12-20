@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b --noEmit && vite build",
+    "build:pages": "tsc -b --noEmit && vite build --mode pages",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit",
     "test": "vitest run"

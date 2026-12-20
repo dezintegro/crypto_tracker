@@ -806,6 +806,7 @@ button.primary:hover:not(:disabled) {
 }
 
 .group h3,
+.keys h3,
 .handover h3 {
   display: flex;
   align-items: center;
@@ -964,6 +965,89 @@ button.primary:hover:not(:disabled) {
   gap: 8px;
 }
 
+/* ─── ключи в браузере ─── */
+
+.keys {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.key-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding-top: 10px;
+  border-top: 1px solid var(--line-soft);
+}
+
+.key-info {
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+.key-name {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.key-info .hint {
+  margin: 2px 0 0;
+  font-size: 12px;
+  color: var(--ink-dim);
+}
+
+.key-info a {
+  color: var(--accent);
+}
+
+.key-form {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex: 1 1 240px;
+  gap: 8px;
+}
+
+.key-form input {
+  flex: 1 1 140px;
+  min-width: 0;
+  padding: 7px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--ink);
+  font: inherit;
+  font-size: 13px;
+}
+
+.key-form input:focus {
+  outline: 2px solid var(--accent);
+  outline-offset: -1px;
+}
+
+.key-form button,
+.key-value button {
+  padding: 6px 12px;
+  font-size: 13px;
+}
+
+.key-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-dim);
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.key-row .alert {
+  flex-basis: 100%;
+  margin: 0;
+}
+
 .perp-row {
   margin: 0;
   font-size: 13px;
@@ -1000,12 +1084,85 @@ button.primary:hover:not(:disabled) {
 
 .foot-buttons {
   display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
 .foot-buttons button {
   padding: 6px 12px;
   font-size: 13px;
+}
+
+.transfer-cell {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--ink-dim);
+  font-size: 12.5px;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.check[data-disabled="true"] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.check input {
+  margin: 0;
+  accent-color: var(--accent);
+}
+
+.check input:disabled {
+  cursor: default;
+}
+
+.modal-foot .alert {
+  margin: 0;
+}
+
+/* ─── окно подтверждения переноса ─── */
+
+.modal.import-modal {
+  width: min(460px, 100%);
+}
+
+.import-dialog {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px 22px 22px;
+}
+
+.import-dialog p {
+  margin: 0;
+}
+
+.import-dialog .hint {
+  color: var(--ink-dim);
+  font-size: 12.5px;
+}
+
+.import-lead {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.import-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
 }
 
 .restore {
