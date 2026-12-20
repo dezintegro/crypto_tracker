@@ -20,6 +20,13 @@ import { config } from "./config";
 import type { AddressRow } from "@crypto-tracker/domain/slices";
 import type { Family, WatchedEntry, Watchlist } from "@crypto-tracker/domain/watchlist";
 import {
+  MANUAL_ASSET_OPTIONS,
+  addManualHolding,
+  manualAssetOf,
+  removeManualHolding,
+} from "@crypto-tracker/domain/manual";
+import type { ManualAssetId, ManualHolding, ManualHoldingDraft } from "@crypto-tracker/domain/manual";
+import {
   canSend,
   importMessage,
   ownerLine,
@@ -43,6 +50,7 @@ import {
 } from "./keyStore";
 import type { BrowserKeys, KeyName } from "./keyStore";
 import { createTransferLink } from "./transferLink";
+import { newManualHoldingId } from "./manualStore";
 
 /**
  * Модалка ведения Списка отслеживания поверх главной. Адреса владельца —
@@ -61,10 +69,12 @@ export function AddressesModal({
   canPersist,
   serverImport,
   keys,
+  manual,
   focus,
   rows,
   onChange,
   onKeysChange,
+  onManualChange,
   onImported,
 }: {
   list: Watchlist;
@@ -76,6 +86,8 @@ export function AddressesModal({
   serverImport: ServerImport | undefined;
   /** Ключи CoinGecko и toncenter, введённые в этом браузере. */
   keys: BrowserKeys;
+  /** Ручные остатки: доллары и Активы на бирже без Адреса. */
+  manual: ManualHolding[];
   /** Куда поставить фокус: в первое пустое поле ярлыка или в поле этого Адреса. */
   focus: AddressesFocus | undefined;
   /** Строки разреза по Адресу: стоимость и Источники под каждым Адресом. */
@@ -83,6 +95,7 @@ export function AddressesModal({
   onChange: (list: Watchlist) => void;
   /** Ложь — ключ не сохранился (хранилище недоступно), это надо сказать владельцу. */
   onKeysChange: (keys: BrowserKeys) => boolean;
+  onManualChange: (manual: ManualHolding[]) => void;
   onImported: (mark: ServerImport) => void;
 }) {
   const close = useRef<HTMLAnchorElement>(null);
@@ -122,15 +135,15 @@ export function AddressesModal({
         <div className="modal-body" ref={body}>
           {!canPersist && (
             <p className="alert" role="alert">
-              Браузер не даёт сохранять данные сайта: правки Списка не переживут перезагрузку.
-              Проверьте, не открыто ли окно в приватном режиме.
+              Браузер не даёт сохранять данные сайта: правки Списка и ручных остатков не переживут
+              перезагрузку. Проверьте, не открыто ли окно в приватном режиме.
             </p>
           )}
 
           {dropped.length > 0 && (
             <p className="alert" role="alert">
               Из хранилища не удалось прочитать {dropped.length} {records(dropped.length)}:{" "}
-              {dropped.join(", ")}. Если это ваши Адреса, заведите их заново — иначе их средства
+              {dropped.join(", ")}. Если это ваши данные, заведите их заново — иначе их средства
               в сумму не войдут.
             </p>
           )}
@@ -138,6 +151,8 @@ export function AddressesModal({
           <AddForm list={list} onChange={onChange} />
 
           <Entries list={list} rows={rows} onChange={onChange} />
+
+          <ManualHoldings manual={manual} onChange={onManualChange} />
 
           <PerpDexes list={list} />
 
@@ -150,6 +165,7 @@ export function AddressesModal({
             previous={previous}
             serverImport={serverImport}
             keys={keys}
+            manual={manual}
             onChange={onChange}
           />
         </div>
@@ -380,12 +396,14 @@ function Footer({
   previous,
   serverImport,
   keys,
+  manual,
   onChange,
 }: {
   list: Watchlist;
   previous: Watchlist | undefined;
   serverImport: ServerImport | undefined;
   keys: BrowserKeys;
+  manual: ManualHolding[];
   onChange: (list: Watchlist) => void;
 }) {
   const [open, setOpen] = useState<"copy" | "restore" | "link" | undefined>(undefined);
@@ -417,7 +435,7 @@ function Footer({
     const url = await createTransferLink(
       `${window.location.origin}${window.location.pathname}`,
       list,
-      targetWithKeys ? keys : undefined,
+      { keys: targetWithKeys ? keys : undefined, manual },
     );
     setOpen("link");
     setLink({ url, withKeys: targetWithKeys });
@@ -556,6 +574,176 @@ function Footer({
         </p>
       )}
     </div>
+  );
+}
+
+/**
+ * Ручные остатки: доллары в кассе и Активы на бирже, введённые владельцем
+ * без Адреса. Живут в браузере рядом со Списком (ADR-0015), а не в
+ * config.local.ts: на Pages личного файла нет, а переносить их туда нужно.
+ */
+function ManualHoldings({
+  manual,
+  onChange,
+}: {
+  manual: ManualHolding[];
+  onChange: (manual: ManualHolding[]) => void;
+}) {
+  const [source, setSource] = useState("");
+  const [kind, setKind] = useState<"usd" | "asset">("usd");
+  const [asset, setAsset] = useState<ManualAssetId>("btc");
+  const [amount, setAmount] = useState("");
+  const [error, setError] = useState<string | undefined>(undefined);
+
+  const submit = (event: FormEvent): void => {
+    event.preventDefault();
+    const draft: ManualHoldingDraft =
+      kind === "usd"
+        ? { source, kind: "usd", amount }
+        : { source, kind: "asset", asset, amount };
+    const added = addManualHolding(manual, draft, newManualHoldingId());
+    if (!added.ok) {
+      setError(added.reason);
+      return;
+    }
+    onChange(added.list);
+    setAmount("");
+    setError(undefined);
+  };
+
+  return (
+    <section className="manual">
+      <h3>Ручные остатки</h3>
+      <p className="hint">
+        Доллары в кассе или Активы на бирже — без Адреса и без ключей. Учитываются в Портфеле
+        наравне с остальными средствами.
+      </p>
+
+      {manual.length > 0 && (
+        <ul className="manual-list">
+          {manual.map((entry) => (
+            <ManualRow
+              key={entry.id}
+              entry={entry}
+              manual={manual}
+              onChange={onChange}
+            />
+          ))}
+        </ul>
+      )}
+
+      <form className="manual-add" onSubmit={submit}>
+        <div className="manual-add-row">
+          <label className="field manual-source">
+            <span>Источник</span>
+            <input
+              value={source}
+              onChange={(event) => {
+                setSource(event.target.value);
+                setError(undefined);
+              }}
+              placeholder={kind === "usd" ? "Наличные, банк" : "Bybit"}
+              autoComplete="off"
+            />
+          </label>
+
+          <label className="field manual-kind">
+            <span>Что</span>
+            <select
+              value={kind}
+              onChange={(event) => {
+                setKind(event.target.value as "usd" | "asset");
+                setError(undefined);
+              }}
+            >
+              <option value="usd">Доллары (USD)</option>
+              <option value="asset">Актив</option>
+            </select>
+          </label>
+
+          {kind === "asset" && (
+            <label className="field manual-asset">
+              <span>Актив</span>
+              <select value={asset} onChange={(event) => setAsset(event.target.value as ManualAssetId)}>
+                {MANUAL_ASSET_OPTIONS.map((option) => (
+                  <option key={option.id} value={option.id}>
+                    {option.symbol} — {option.title}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+
+          <label className="field manual-amount">
+            <span>{kind === "usd" ? "Сумма, $" : "Количество"}</span>
+            <input
+              value={amount}
+              onChange={(event) => {
+                setAmount(event.target.value);
+                setError(undefined);
+              }}
+              placeholder={kind === "usd" ? "3000" : "0.25"}
+              inputMode="decimal"
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </label>
+
+          <button type="submit" className="primary">
+            Добавить
+          </button>
+        </div>
+
+        {error !== undefined && (
+          <p className="alert" role="alert">
+            {error}
+          </p>
+        )}
+      </form>
+    </section>
+  );
+}
+
+function ManualRow({
+  entry,
+  manual,
+  onChange,
+}: {
+  entry: ManualHolding;
+  manual: ManualHolding[];
+  onChange: (manual: ManualHolding[]) => void;
+}) {
+  const [confirming, setConfirming] = useState(false);
+  const subtitle =
+    entry.kind === "usd"
+      ? `${entry.amount} $ — доллары`
+      : `${entry.amount} ${manualAssetOf(entry.asset).symbol} — актив`;
+
+  return (
+    <li className="manual-row">
+      <div className="key-info">
+        <div className="key-name">{entry.source}</div>
+        <p className="hint">{subtitle}</p>
+      </div>
+      {confirming ? (
+        <span className="confirm">
+          <button
+            type="button"
+            className="danger"
+            onClick={() => onChange(removeManualHolding(manual, entry.id))}
+          >
+            Убрать
+          </button>
+          <button type="button" className="link" onClick={() => setConfirming(false)}>
+            Отмена
+          </button>
+        </span>
+      ) : (
+        <button type="button" className="link quiet" onClick={() => setConfirming(true)}>
+          Убрать
+        </button>
+      )}
+    </li>
   );
 }
 

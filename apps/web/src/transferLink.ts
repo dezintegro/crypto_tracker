@@ -1,3 +1,5 @@
+import { decodeManualHoldings, mergeManualHoldings } from "@crypto-tracker/domain/manual";
+import type { ManualHolding } from "@crypto-tracker/domain/manual";
 import { decodeWatchlist, mergeWatchlists } from "@crypto-tracker/domain/watchlist";
 import type { WatchedEntry, Watchlist } from "@crypto-tracker/domain/watchlist";
 import {
@@ -9,16 +11,19 @@ import {
 import type { BrowserKeys, KeyName } from "./keyStore";
 
 /**
- * Разовый перенос Списка (и по желанию ключей) на другое устройство ссылкой.
+ * Разовый перенос Списка, ручных остатков и по желанию ключей на другое
+ * устройство ссылкой.
  *
- *   <адрес сайта>#/import/v1.<данные>
+ *   <адрес сайта>#/import/v2.<данные>
  *
  * Данные — base64url от deflate-raw (`CompressionStream`) от JSON
- * `{ "entries": [...], "keys"?: {...} }`. Всё после `#` браузер на сервер
- * не отправляет, поэтому GitHub содержимое ссылки не видит.
+ * `{ "entries": [...], "keys"?: {...}, "manual"?: [...] }`. Всё после `#`
+ * браузер на сервер не отправляет, поэтому GitHub содержимое ссылки не видит.
  *
- * Префикс `v1.` даёт сменить формат, не ломая старые ссылки молча:
- * незнакомая версия говорит, что ссылка из более новой версии трекера.
+ * Префикс версии даёт менять формат, не ломая старые ссылки молча: `v1.`
+ * читается по-прежнему (без ручных остатков), незнакомая версия говорит,
+ * что ссылка из более новой версии трекера. Новые ссылки — `v2.`: старый
+ * клиент покажет предупреждение о новой версии, а не потеряет manual молча.
  */
 export const IMPORT_ROUTE_PREFIX = "#/import/";
 
@@ -27,6 +32,7 @@ export type TransferLinkData = {
   /** Записи, которые разбор отбросил; о них надо сказать владельцу. */
   dropped: string[];
   keys?: BrowserKeys;
+  manual: ManualHolding[];
 };
 
 export type TransferReadResult =
@@ -41,6 +47,10 @@ export type AppliedTransfer = {
   /** Какие ключи из ссылки заменят уже имеющиеся в этом браузере. */
   replacedKeys: KeyName[];
   keysChanged: boolean;
+  manual: ManualHolding[];
+  manualAdded: number;
+  manualReplaced: number;
+  manualChanged: boolean;
 };
 
 export function isImportRoute(hash: string): boolean {
@@ -51,17 +61,28 @@ export function isImportRoute(hash: string): boolean {
 export async function createTransferLink(
   baseUrl: string,
   list: Watchlist,
-  keys?: BrowserKeys,
+  options: { keys?: BrowserKeys; manual?: ManualHolding[] } = {},
 ): Promise<string> {
-  const encoded = await encodeTransferData(list, keys);
-  return `${baseUrl}#/import/v1.${encoded}`;
+  const encoded = await encodeTransferData(list, options.keys, options.manual);
+  return `${baseUrl}#/import/v2.${encoded}`;
 }
 
-async function encodeTransferData(list: Watchlist, keys?: BrowserKeys): Promise<string> {
-  const payload: { entries: WatchedEntry[]; keys?: BrowserKeys } = { entries: list.entries };
+async function encodeTransferData(
+  list: Watchlist,
+  keys?: BrowserKeys,
+  manual?: ManualHolding[],
+): Promise<string> {
+  const payload: {
+    entries: WatchedEntry[];
+    keys?: BrowserKeys;
+    manual?: ManualHolding[];
+  } = { entries: list.entries };
   const cleaned = normalizeKeys(keys);
   if (presentKeyNames(cleaned).length > 0) {
     payload.keys = cleaned;
+  }
+  if (manual !== undefined && manual.length > 0) {
+    payload.manual = manual;
   }
   const bytes = new TextEncoder().encode(JSON.stringify(payload));
   const compressed = await runStream(bytes, new CompressionStream("deflate-raw"));
@@ -80,7 +101,7 @@ export async function readTransferLink(input: string): Promise<TransferReadResul
   if (version === null) {
     return corrupted();
   }
-  if (version[1] !== "1") {
+  if (version[1] !== "1" && version[1] !== "2") {
     return { ok: false, reason: "newer" };
   }
 
@@ -139,6 +160,17 @@ export async function readTransferLink(input: string): Promise<TransferReadResul
     }
   }
 
+  let manual: ManualHolding[] = [];
+  const manualDropped: string[] = [];
+  if (Object.prototype.hasOwnProperty.call(fields, "manual") && fields["manual"] !== undefined) {
+    const decodedManual = decodeManualHoldings(fields["manual"]);
+    if (decodedManual === undefined) {
+      return corrupted();
+    }
+    manual = decodedManual.list;
+    manualDropped.push(...decodedManual.dropped);
+  }
+
   const decoded = decodeWatchlist(text);
   if (decoded === undefined) {
     return corrupted();
@@ -148,8 +180,9 @@ export async function readTransferLink(input: string): Promise<TransferReadResul
     ok: true,
     data: {
       list: decoded.list,
-      dropped: decoded.dropped,
+      dropped: [...decoded.dropped, ...manualDropped],
       ...(keys === undefined ? {} : { keys }),
+      manual,
     },
   };
 }
@@ -158,14 +191,15 @@ export async function readTransferLink(input: string): Promise<TransferReadResul
  * Слияние Списка из ссылки с текущим — той же доклейкой, что у «Восстановить»:
  * замена стёрла бы Адреса, заведённые на этом устройстве. Ключи из ссылки
  * заменяют одноимённые имеющиеся; второй ключ, которого в ссылке нет, остаётся.
+ * Ручные остатки сливаются по источнику и Активу: совпавшая запись заменяет
+ * сумму, новая прибавляется.
  */
 export function applyTransfer(
-  into: Watchlist,
-  currentKeys: BrowserKeys,
+  current: { list: Watchlist; keys: BrowserKeys; manual: ManualHolding[] },
   data: TransferLinkData,
 ): AppliedTransfer {
-  const merged = mergeWatchlists(into, data.list);
-  const existingKeys = normalizeKeys(currentKeys);
+  const merged = mergeWatchlists(current.list, data.list);
+  const existingKeys = normalizeKeys(current.keys);
   const incoming = normalizeKeys(data.keys ?? {});
   const incomingNames = presentKeyNames(incoming);
   const replacedKeys = incomingNames.filter((name) => normalizeKey(existingKeys[name]) !== undefined);
@@ -173,6 +207,7 @@ export function applyTransfer(
     incomingNames.length === 0
       ? existingKeys
       : normalizeKeys({ ...existingKeys, ...incoming });
+  const mergedManual = mergeManualHoldings(current.manual, data.manual ?? []);
 
   return {
     list: merged.list,
@@ -181,6 +216,10 @@ export function applyTransfer(
     keys,
     replacedKeys,
     keysChanged: incomingNames.length > 0,
+    manual: mergedManual.list,
+    manualAdded: mergedManual.added,
+    manualReplaced: mergedManual.replaced,
+    manualChanged: (data.manual ?? []).length > 0,
   };
 }
 

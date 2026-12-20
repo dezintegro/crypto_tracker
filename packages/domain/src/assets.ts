@@ -643,7 +643,7 @@ export const stableSymbols: string[] = ["USDC", "USDT", "USDT0", "USDH", "USDE",
  * в репозиторий, до владельца не доезжает, и средства на нём просто перестают
  * считаться при формально полном Снимке.
  */
-export type PersonalConfig = Partial<Config>;
+export type PersonalConfig = Partial<Omit<Config, "manualHoldings">>;
 
 const ALL_PERP_DEXES = Object.fromEntries(PERP_DEX_IDS.map((dex) => [dex, true])) as Record<
   PerpDexId,

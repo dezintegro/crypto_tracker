@@ -46,7 +46,16 @@ export function shortAddress(address: string): string {
 }
 
 export function kindTitle(kind: SourceRow["kind"]): string {
-  return kind === "onchain" ? "он-чейн" : kind === "perp-dex" ? "перп-декс" : "биржа";
+  switch (kind) {
+    case "onchain":
+      return "он-чейн";
+    case "perp-dex":
+      return "перп-декс";
+    case "exchange":
+      return "биржа";
+    case "manual":
+      return "вручную";
+  }
 }
 
 // ─────────── Пыль ───────────

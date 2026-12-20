@@ -1,7 +1,13 @@
 import { decodeFunctionResult, encodeFunctionData, parseAbi } from "viem";
 import { bybitKeySource } from "./bybit";
+import {
+  MANUAL_USD_ASSET,
+  manualAssetOf,
+  parseManualAmount,
+  type ManualHolding,
+} from "./manual";
 import { tronAddressHex } from "./tronAddress";
-import { toMinorUnits, toMinorUnitsFromText } from "./decimal";
+import { toMinorUnitsFromText } from "./decimal";
 import { withRetry, type Sleep } from "./retry";
 import { associatedTokenAddress, decodeSolanaAddress } from "./solanaAddress";
 import { tonRawAddress } from "./tonAddress";
@@ -1155,19 +1161,6 @@ async function tonJettonAmounts(
 }
 
 /**
- * Сумма, вписанная руками, выражена сразу в Базовой валюте: минимальная
- * единица — цент, цена известна без запроса и равна единице. Ключ агрегации
- * общий на весь доллар — два ручных остатка в Снимке сложатся, а не разъедутся.
- */
-const usdHolding: Asset = {
-  key: "usd",
-  symbol: "USD",
-  decimals: 2,
-  stable: true,
-  price: { kind: "fixed", priceUsd: 1 },
-};
-
-/**
  * Средства владельца в TON: нативный TON плюс jetton-Активы фиксированного
  * списка (ADR-0002).
  *
@@ -1256,23 +1249,46 @@ function tonSource(addresses: WatchedAddress[], tokens: TokenAsset[]): Source {
   };
 }
 
-function bybitSource(holdingUsd: number): Source {
+/**
+ * Ручные остатки одного Источника — одной записью Источника, как и Сеть:
+ * иначе два Актива на одной бирже дали бы две строки в разрезе по Источнику.
+ * Сеть не спрашивается вовсе, поэтому ни один запрос из-за ручного остатка
+ * не выполняется; цена Актива, если он задан, оценивается общим путём.
+ */
+function manualSource(title: string, entries: ManualHolding[]): Source {
   return {
-    id: "bybit",
-    title: SOURCE_TITLES.bybit,
-    kind: "exchange",
-    // Адреса у биржи нет, поэтому у Reading остаётся незаполненным address.
+    id: `manual:${title}`,
+    title,
+    kind: "manual",
+    retriesInternally: true,
     read: async (): Promise<Reading[]> => {
-      if (holdingUsd < 0) {
-        throw new Error(`Остаток на Bybit не может быть отрицательным: ${holdingUsd}`);
-      }
-      // Дробнее цента Базовая валюта не бывает: лишние знаки округляются здесь.
-      const amount = toMinorUnits(holdingUsd, usdHolding.decimals);
-
-      // Нулевой остаток — успех с нулём Холдингов, а не недоступный Источник.
-      return amount > 0n ? [{ asset: usdHolding, amount }] : [];
+      return entries.map((entry) => {
+        if (entry.kind === "usd") {
+          const parsed = parseManualAmount(entry.amount, MANUAL_USD_ASSET.decimals);
+          if (!parsed.ok) {
+            throw new Error(`Ручной остаток «${title}»: ${parsed.reason}`);
+          }
+          return { asset: MANUAL_USD_ASSET, amount: parsed.amount };
+        }
+        const asset = manualAssetOf(entry.asset);
+        const parsed = parseManualAmount(entry.amount, asset.decimals);
+        if (!parsed.ok) {
+          throw new Error(`Ручной остаток «${title}»: ${parsed.reason}`);
+        }
+        return { asset, amount: parsed.amount };
+      });
     },
   };
+}
+
+function manualSources(holdings: ManualHolding[]): Source[] {
+  const groups = new Map<string, ManualHolding[]>();
+  for (const entry of holdings) {
+    const list = groups.get(entry.source) ?? [];
+    list.push(entry);
+    groups.set(entry.source, list);
+  }
+  return [...groups].map(([title, entries]) => manualSource(title, entries));
 }
 
 /**
@@ -2070,16 +2086,16 @@ export function listSources(config: Config): Source[] {
     sources.push(tonSource(dedupeAddresses(tonAddresses, "ton"), config.tonTokens ?? []));
   }
 
+  // Ручные остатки живут в браузере (ADR-0015) и приходят сюда из него:
+  // их Источники ничего не спрашивают в сети.
+  sources.push(...manualSources(config.manualHoldings ?? []));
+
   // Адреса у биржи нет вовсе — это не он-чейн Источник, и списки Адресов
-  // его не касаются. Ключ старше вписанного руками остатка: рядом они
-  // означали бы, что одна и та же биржа посчитана дважды, а настоящие данные
-  // всегда точнее догадки. Ни того ни другого — выключенный Источник:
-  // его нет в списке вовсе, поэтому он не может оказаться и среди
-  // не ответивших.
+  // его не касаются. Ключ Bybit включает настоящую интеграцию, а не ручной
+  // ввод: без ключа и без ручных остатков Источника нет вовсе, поэтому он
+  // не может оказаться и среди не ответивших.
   if (config.bybit !== undefined) {
     sources.push(bybitKeySource(config.bybit, config.stableSymbols ?? []));
-  } else if (config.bybitHoldingUsd !== undefined) {
-    sources.push(bybitSource(config.bybitHoldingUsd));
   }
 
   // Перп-дексы читаются по EVM-Адресам и без ключей. Невключённого

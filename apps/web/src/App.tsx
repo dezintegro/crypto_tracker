@@ -5,6 +5,7 @@ import type { AddressRow, StabilitySlice } from "@crypto-tracker/domain/slices";
 import type { Snapshot } from "@crypto-tracker/domain/types";
 import { applyWatchlist, relabel } from "@crypto-tracker/domain/watchlist";
 import type { Watchlist } from "@crypto-tracker/domain/watchlist";
+import type { ManualHolding } from "@crypto-tracker/domain/manual";
 import { config, isPagesBuild, isUsingExampleConfig, referenceOverrides } from "./config";
 import { AddressesModal } from "./AddressesModal";
 import {
@@ -21,6 +22,7 @@ import { applyTransfer, isImportRoute, readTransferLink } from "./transferLink";
 import type { TransferLinkData } from "./transferLink";
 import { ImportDialog } from "./ImportDialog";
 import type { ImportDialogState, ImportOutcome } from "./ImportDialog";
+import { loadManualHoldings, saveManualHoldings } from "./manualStore";
 import { httpTransport } from "./transport";
 import { formatAgo, formatShare, formatSnapshotMoment, formatUsd } from "./format";
 import { TotalCard } from "./dashboard/TotalCard";
@@ -99,6 +101,7 @@ function Portfolio() {
   const [stored, setStored] = useState(() => loadWatchlist(config));
   const [canPersist, setCanPersist] = useState(true);
   const [keys, setKeys] = useState<BrowserKeys>(() => loadKeys());
+  const [manual, setManual] = useState(() => loadManualHoldings());
   const [transfer, setTransfer] = useState<ImportDialogState | undefined>(undefined);
   const handledImport = useRef<string | undefined>(undefined);
   const importRequest = useRef(0);
@@ -111,7 +114,10 @@ function Portfolio() {
     loadServerImport(),
   );
 
-  const effectiveConfig = useMemo(() => applyWatchlist(config, stored.list), [stored.list]);
+  const effectiveConfig = useMemo(
+    () => ({ ...applyWatchlist(config, stored.list), manualHoldings: manual.list }),
+    [stored.list, manual.list],
+  );
   // Читалка берёт конфигурацию из ссылки: пересобирать refresh на каждую
   // правку Списка незачем, а устаревшее замыкание прочитало бы старые Адреса.
   const configRef = useRef(effectiveConfig);
@@ -153,17 +159,18 @@ function Portfolio() {
   // и эффект ключа должен быть виден, как после кнопки «Обновить».
   const listKey = readingKey(stored.list);
   const keysKey = JSON.stringify(normalizeKeys(keys));
-  const seenKeys = useRef<{ list: string; keys: string } | undefined>(undefined);
+  const manualKey = JSON.stringify(manual.list);
+  const seenKeys = useRef<{ list: string; keys: string; manual: string } | undefined>(undefined);
   useEffect(() => {
     const previousSeen = seenKeys.current;
     const keysChanged = previousSeen !== undefined && previousSeen.keys !== keysKey;
-    seenKeys.current = { list: listKey, keys: keysKey };
+    seenKeys.current = { list: listKey, keys: keysKey, manual: manualKey };
     const timer = window.setTimeout(
       () => void refresh(keysChanged ? { manual: true } : {}),
       keysChanged ? 0 : REFRESH_DEBOUNCE_MS,
     );
     return () => window.clearTimeout(timer);
-  }, [refresh, listKey, keysKey]);
+  }, [refresh, listKey, keysKey, manualKey]);
 
   const changeWatchlist = useCallback((list: Watchlist) => {
     setStored((was) => {
@@ -185,9 +192,17 @@ function Portfolio() {
     return true;
   }, []);
 
+  const changeManual = useCallback((next: ManualHolding[]) => {
+    setManual((was) => ({ ...was, list: next }));
+    setCanPersist(saveManualHoldings(next));
+  }, []);
+
   const acceptTransfer = useCallback(
     (data: TransferLinkData): ImportOutcome => {
-      const applied = applyTransfer(stored.list, keys, data);
+      const applied = applyTransfer(
+        { list: stored.list, keys, manual: manual.list },
+        data,
+      );
       changeWatchlist(applied.list);
       let keysFailed = false;
       if (applied.keysChanged) {
@@ -198,14 +213,26 @@ function Portfolio() {
           keysFailed = true;
         }
       }
+      let manualFailed = false;
+      if (applied.manualChanged) {
+        if (saveManualHoldings(applied.manual)) {
+          setManual((was) => ({ ...was, list: applied.manual }));
+        } else {
+          manualFailed = true;
+          setCanPersist(false);
+        }
+      }
       return {
         added: applied.added,
         known: applied.known,
         replacedKeys: applied.replacedKeys,
         keysFailed,
+        manualAdded: applied.manualAdded,
+        manualReplaced: applied.manualReplaced,
+        manualFailed,
       };
     },
-    [stored.list, keys, changeWatchlist],
+    [stored.list, keys, manual.list, changeWatchlist],
   );
 
   // Ссылка переноса приходит хэшем. Адресная строка очищается ДО разбора
@@ -311,7 +338,7 @@ function Portfolio() {
       <div className="notes">
         {/* Пустой Список — это не поломка, а состояние свежего браузера:
             считать нечего, и сказать об этом надо прямо. */}
-        {stored.list.entries.length === 0 && (
+        {stored.list.entries.length === 0 && manual.list.length === 0 && (
           <p className="note">
             Ни одного Адреса не отслеживается.{" "}
             <a href={ADDRESSES_ROUTE}>Заведите Адрес</a>, чтобы было что считать.
@@ -432,14 +459,16 @@ function Portfolio() {
         <AddressesModal
           list={stored.list}
           previous={previous}
-          dropped={stored.dropped}
+          dropped={[...stored.dropped, ...manual.dropped]}
           canPersist={canPersist}
           serverImport={serverImport}
           keys={keys}
+          manual={manual.list}
           focus={addresses.focus}
           rows={slices?.address.rows}
           onChange={changeWatchlist}
           onKeysChange={changeKeys}
+          onManualChange={changeManual}
           onImported={markImported}
         />
       )}
@@ -448,6 +477,7 @@ function Portfolio() {
         <ImportDialog
           state={transfer}
           currentKeys={keys}
+          currentManual={manual.list}
           onAccept={(data) => {
             const outcome = acceptTransfer(data);
             setTransfer({ kind: "result", data, outcome });

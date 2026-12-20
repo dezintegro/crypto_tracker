@@ -1,3 +1,4 @@
+import type { ManualHolding } from "./manual";
 import type { PriceSourceFailure } from "./prices";
 import type { Sleep } from "./retry";
 import type { SolanaTokenStandard } from "./solanaAddress";
@@ -118,7 +119,7 @@ export type TokenAsset = Asset & { contract: string };
 export type SolanaTokenAsset = TokenAsset & { standard: SolanaTokenStandard };
 
 /** Вид Источника определяет способ чтения, а не оформление. */
-export type SourceKind = "onchain" | "perp-dex" | "exchange";
+export type SourceKind = "onchain" | "perp-dex" | "exchange" | "manual";
 
 /** Прочитанное количество: Холдинг до оценки в Базовой валюте. */
 export type Reading = {
@@ -340,12 +341,11 @@ export type Config = {
    */
   tonTokens?: TokenAsset[];
   /**
-   * Остаток на Bybit в Базовой валюте, вписанный владельцем руками: приватные
-   * эндпоинты Bybit требуют HMAC-подписи секретом, а секрету в браузере не
-   * место (ADR-0001). Незаданное значение — выключенный Источник, а не
-   * недоступный: Полнота от этого не страдает.
+   * Ручные остатки: доллары в кассе или Активы на бирже, введённые
+   * владельцем в браузере (ADR-0015). В личной конфигурации сборки этот
+   * список не задаётся — его подставляет фронт из своего хранилища.
    */
-  bybitHoldingUsd?: number;
+  manualHoldings?: ManualHolding[];
   /**
    * Ключ Bybit: с ним биржа читается по-настоящему, а не вписывается руками.
    * Живёт только на сервере — подпись в браузере означала бы секрет

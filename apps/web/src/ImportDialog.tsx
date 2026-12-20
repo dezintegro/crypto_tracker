@@ -1,5 +1,7 @@
 import { useEffect, useRef } from "react";
 import type { RefObject } from "react";
+import { manualHoldingAmountText, manualReplacements } from "@crypto-tracker/domain/manual";
+import type { ManualHolding } from "@crypto-tracker/domain/manual";
 import { KEY_TITLES, presentKeyNames } from "./keyStore";
 import type { BrowserKeys, KeyName } from "./keyStore";
 import type { TransferLinkData } from "./transferLink";
@@ -10,6 +12,9 @@ export type ImportOutcome = {
   known: number;
   replacedKeys: KeyName[];
   keysFailed: boolean;
+  manualAdded: number;
+  manualReplaced: number;
+  manualFailed: boolean;
 };
 
 export type ImportDialogState =
@@ -29,11 +34,13 @@ export type ImportDialogState =
 export function ImportDialog({
   state,
   currentKeys,
+  currentManual,
   onAccept,
   onClose,
 }: {
   state: ImportDialogState;
   currentKeys: BrowserKeys;
+  currentManual: ManualHolding[];
   onAccept: (data: TransferLinkData) => void;
   onClose: () => void;
 }) {
@@ -86,6 +93,7 @@ export function ImportDialog({
             <Confirm
               data={state.data}
               currentKeys={currentKeys}
+              currentManual={currentManual}
               rejectRef={rejectButton}
               onAccept={() => onAccept(state.data)}
               onReject={onClose}
@@ -123,18 +131,21 @@ export function ImportDialog({
 function Confirm({
   data,
   currentKeys,
+  currentManual,
   rejectRef,
   onAccept,
   onReject,
 }: {
   data: TransferLinkData;
   currentKeys: BrowserKeys;
+  currentManual: ManualHolding[];
   rejectRef: RefObject<HTMLButtonElement | null>;
   onAccept: () => void;
   onReject: () => void;
 }) {
   const incomingKeys = data.keys === undefined ? [] : presentKeyNames(data.keys);
   const replaced = incomingKeys.filter((name) => currentKeys[name] !== undefined);
+  const replacedManual = manualReplacements(currentManual, data.manual);
 
   return (
     <>
@@ -142,9 +153,19 @@ function Confirm({
       {incomingKeys.length > 0 && (
         <p className="hint">и ключи: {titles(incomingKeys)}</p>
       )}
+      {data.manual.length > 0 && (
+        <p className="hint">
+          и ручные остатки: {data.manual.map(manualText).join("; ")}
+        </p>
+      )}
       {replaced.length > 0 && (
         <p className="alert" role="alert">
           Ключи из ссылки заменят имеющиеся: {titles(replaced)}.
+        </p>
+      )}
+      {replacedManual.length > 0 && (
+        <p className="alert" role="alert">
+          Ручные остатки из ссылки заменят имеющиеся: {replacedManual.map(manualText).join("; ")}.
         </p>
       )}
       {data.dropped.length > 0 && (
@@ -196,6 +217,17 @@ function Result({
           применены.
         </p>
       )}
+      {data.manual.length > 0 && !outcome.manualFailed && (
+        <p className="hint">
+          Ручные остатки: добавлено {outcome.manualAdded}, заменено {outcome.manualReplaced}.
+        </p>
+      )}
+      {outcome.manualFailed && (
+        <p className="alert" role="alert">
+          Не удалось сохранить ручные остатки: браузер не даёт сохранить данные сайта. Ручные
+          остатки из ссылки не применены.
+        </p>
+      )}
       {data.dropped.length > 0 && (
         <p className="alert" role="alert">
           Не удалось прочитать {data.dropped.length} {records(data.dropped.length)}:{" "}
@@ -213,6 +245,10 @@ function Result({
 
 function titles(names: KeyName[]): string {
   return names.map((name) => KEY_TITLES[name]).join(", ");
+}
+
+function manualText(entry: ManualHolding): string {
+  return `${entry.source}: ${manualHoldingAmountText(entry)}`;
 }
 
 function records(count: number): string {

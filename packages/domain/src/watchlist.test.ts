@@ -250,7 +250,7 @@ const baseConfig: Config = {
       tokens: [],
     },
   ],
-  bybitHoldingUsd: 100,
+  manualHoldings: [{ id: "manual-1", source: "Наличные", kind: "usd", amount: "100" }],
   stableSymbols: ["USDC"],
 };
 
@@ -276,9 +276,9 @@ describe("applyWatchlist", () => {
     expect(applied.tronAddresses).toHaveLength(1);
     expect(applied.solanaAddresses).toHaveLength(1);
     expect(applied.tonAddresses).toHaveLength(1);
-    // Сети, узлы, состав Активов и остаток на бирже — из файла, не из Списка.
+    // Сети, узлы, состав Активов и ручные остатки — из конфигурации, не из Списка.
     expect(applied.networks).toBe(baseConfig.networks);
-    expect(applied.bybitHoldingUsd).toBe(100);
+    expect(applied.manualHoldings).toBe(baseConfig.manualHoldings);
   });
 
   it("пустое семейство — это выключенный Источник, а не недоступный", () => {

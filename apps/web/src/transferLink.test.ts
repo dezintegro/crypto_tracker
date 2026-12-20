@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Family, Watchlist } from "@crypto-tracker/domain/watchlist";
+import type { ManualHolding } from "@crypto-tracker/domain/manual";
 import {
   applyTransfer,
   createTransferLink,
@@ -24,6 +25,11 @@ const list: Watchlist = {
   ],
 };
 
+const manual: ManualHolding[] = [
+  { id: "m-cash", source: "Наличные", kind: "usd", amount: "3000" },
+  { id: "m-btc", source: "Bybit", kind: "asset", asset: "btc", amount: "0.25" },
+];
+
 function encodeBase64Url(bytes: Uint8Array): string {
   let binary = "";
   for (const byte of bytes) {
@@ -42,13 +48,13 @@ async function compress(text: string): Promise<string> {
 }
 
 describe("ссылка для переноса", () => {
-  it("туда-обратно с ключами: ключи обрезаются по краям", async () => {
+  it("туда-обратно с ключами и ручными остатками: ключи обрезаются по краям", async () => {
     const link = await createTransferLink(base, list, {
-      coingecko: " cg-secret\n",
-      toncenter: "ton-secret  ",
+      keys: { coingecko: " cg-secret\n", toncenter: "ton-secret  " },
+      manual,
     });
 
-    expect(link.startsWith(`${base}#/import/v1.`)).toBe(true);
+    expect(link.startsWith(`${base}#/import/v2.`)).toBe(true);
     const decoded = await readTransferLink(link.slice(link.indexOf("#")));
     expect(decoded).toEqual({
       ok: true,
@@ -56,19 +62,27 @@ describe("ссылка для переноса", () => {
         list,
         dropped: [],
         keys: { coingecko: "cg-secret", toncenter: "ton-secret" },
+        manual,
       },
     });
   });
 
-  it("туда-обратно без ключей: поля keys в данных нет", async () => {
-    const link = await createTransferLink(base, list);
+  it("туда-обратно без ключей: поля keys нет, ручные остатки переносятся", async () => {
+    const link = await createTransferLink(base, list, { manual });
     const decoded = await readTransferLink(link);
 
-    expect(decoded).toEqual({ ok: true, data: { list, dropped: [] } });
+    expect(decoded).toEqual({ ok: true, data: { list, dropped: [], manual } });
+  });
+
+  it("старая ссылка v1 по-прежнему читается, ручных остатков в ней нет", async () => {
+    const data = await compress(JSON.stringify({ entries: list.entries }));
+    const decoded = await readTransferLink(`#/import/v1.${data}`);
+
+    expect(decoded).toEqual({ ok: true, data: { list, dropped: [], manual: [] } });
   });
 
   it("незнакомая версия не разбирается молча", async () => {
-    expect(await readTransferLink("#/import/v2.whatever")).toEqual({ ok: false, reason: "newer" });
+    expect(await readTransferLink("#/import/v3.whatever")).toEqual({ ok: false, reason: "newer" });
     expect(await readTransferLink("#/import/v10.AAAA")).toEqual({ ok: false, reason: "newer" });
   });
 
@@ -80,6 +94,7 @@ describe("ссылка для переноса", () => {
     const entriesNotArray = await compress(JSON.stringify({ entries: "нет" }));
     const badKeys = await compress(JSON.stringify({ entries: [], keys: "секрет" }));
     const badKeyValue = await compress(JSON.stringify({ entries: [], keys: { coingecko: 5 } }));
+    const badManual = await compress(JSON.stringify({ entries: [], manual: "нет" }));
 
     for (const hash of [
       "https://dezintegro.github.io/crypto_tracker/",
@@ -96,6 +111,7 @@ describe("ссылка для переноса", () => {
       `#/import/v1.${entriesNotArray}`,
       `#/import/v1.${badKeys}`,
       `#/import/v1.${badKeyValue}`,
+      `#/import/v1.${badManual}`,
     ]) {
       expect(await readTransferLink(hash), hash).toEqual({ ok: false, reason: "corrupted" });
     }
@@ -109,20 +125,27 @@ describe("ссылка для переноса", () => {
           { family: "нет такого семейства", address: "0xbad" },
           "мусор",
         ],
+        manual: [
+          { id: "ok", source: "Наличные", kind: "usd", amount: "3000" },
+          { id: "bad", source: "Bybit", kind: "asset", asset: "экзотика", amount: "1" },
+        ],
       }),
     );
 
-    const decoded = await readTransferLink(`#/import/v1.${data}`);
+    const decoded = await readTransferLink(`#/import/v2.${data}`);
     expect(decoded.ok).toBe(true);
     if (!decoded.ok) {
       return;
     }
     expect(decoded.data.list.entries).toHaveLength(1);
-    expect(decoded.data.dropped).toHaveLength(2);
+    expect(decoded.data.manual).toEqual([
+      { id: "ok", source: "Наличные", kind: "usd", amount: "3000" },
+    ]);
+    expect(decoded.data.dropped).toHaveLength(3);
     expect(decoded.data.dropped).toContain("0xbad");
   });
 
-  it("тридцать Адресов с ярлыками и обоими ключами дают ссылку не длиннее 4 000 символов", async () => {
+  it("тридцать Адресов с ярлыками, ручные остатки и оба ключа дают ссылку не длиннее 4 000 символов", async () => {
     const families: Family[] = ["evm", "bitcoin", "tron", "solana", "ton"];
     const label = "ярлыккошелёк";
     expect(label).toHaveLength(12);
@@ -147,7 +170,10 @@ describe("ссылка для переноса", () => {
     const link = await createTransferLink(
       base,
       { entries },
-      { coingecko: `CG-${"a".repeat(27)}`, toncenter: "b".repeat(64) },
+      {
+        keys: { coingecko: `CG-${"a".repeat(27)}`, toncenter: "b".repeat(64) },
+        manual,
+      },
     );
 
     expect(link.length).toBeLessThanOrEqual(4000);
@@ -159,6 +185,7 @@ describe("ссылка для переноса", () => {
         coingecko: `CG-${"a".repeat(27)}`,
         toncenter: "b".repeat(64),
       });
+      expect(decoded.data.manual).toEqual(manual);
     }
   });
 });
@@ -170,12 +197,16 @@ describe("применение переноса к текущему устрой
       { family: "tron", address: `T${"1".repeat(33)}`, wallet: "торговый" },
     ],
   };
+  const currentManual: ManualHolding[] = [
+    { id: "old-btc", source: "Bybit", kind: "asset", asset: "btc", amount: "1" },
+    { id: "old-cash", source: "Наличные", kind: "usd", amount: "500" },
+  ];
 
   it("Список сливается, а не заменяется: повторы не удваиваются", () => {
-    const applied = applyTransfer(current, {}, {
-      list,
-      dropped: [],
-    });
+    const applied = applyTransfer(
+      { list: current, keys: {}, manual: [] },
+      { list, dropped: [], manual: [] },
+    );
 
     expect(applied.added).toBe(1);
     expect(applied.known).toBe(1);
@@ -183,13 +214,13 @@ describe("применение переноса к текущему устрой
     expect(applied.list.entries.map((entry) => entry.address)).toContain(`T${"1".repeat(33)}`);
     expect(applied.keysChanged).toBe(false);
     expect(applied.keys).toEqual({});
+    expect(applied.manualChanged).toBe(false);
   });
 
   it("ключи из ссылки заменяют одноимённые и не трогают остальные", () => {
     const applied = applyTransfer(
-      current,
-      { coingecko: "old-cg", toncenter: "old-ton" },
-      { list, dropped: [], keys: { coingecko: "new-cg" } },
+      { list: current, keys: { coingecko: "old-cg", toncenter: "old-ton" }, manual: [] },
+      { list, dropped: [], keys: { coingecko: "new-cg" }, manual: [] },
     );
 
     expect(applied.replacedKeys).toEqual(["coingecko"]);
@@ -197,11 +228,37 @@ describe("применение переноса к текущему устрой
     expect(applied.keysChanged).toBe(true);
   });
 
+  it("ручные остатки: совпавший заменяется, новый прибавляется, остальной остаётся", () => {
+    const applied = applyTransfer(
+      { list: current, keys: {}, manual: currentManual },
+      {
+        list,
+        dropped: [],
+        manual: [
+          { id: "new-btc", source: "Bybit", kind: "asset", asset: "btc", amount: "0.5" },
+          { id: "new-ton", source: "Bybit", kind: "asset", asset: "ton", amount: "10" },
+        ],
+      },
+    );
+
+    expect(applied.manualChanged).toBe(true);
+    expect(applied.manualAdded).toBe(1);
+    expect(applied.manualReplaced).toBe(1);
+    expect(applied.manual).toHaveLength(3);
+    expect(applied.manual.find((entry) => entry.id === "old-btc")).toEqual({
+      id: "old-btc",
+      source: "Bybit",
+      kind: "asset",
+      asset: "btc",
+      amount: "0.5",
+    });
+    expect(applied.manual.find((entry) => entry.id === "old-cash")).toEqual(currentManual[1]);
+  });
+
   it("новый ключ без совпадения ничего не заменяет", () => {
     const applied = applyTransfer(
-      current,
-      { toncenter: "old-ton" },
-      { list, dropped: [], keys: { coingecko: "new-cg" } },
+      { list: current, keys: { toncenter: "old-ton" }, manual: [] },
+      { list, dropped: [], keys: { coingecko: "new-cg" }, manual: [] },
     );
 
     expect(applied.replacedKeys).toEqual([]);

@@ -410,6 +410,10 @@ button:disabled {
   background: var(--ink-dim);
 }
 
+.bar .kind-manual {
+  background: var(--series-4);
+}
+
 /* ─── строки разреза ─── */
 
 /* Одна модель строки: точка, имя с подписью, стоимость, доля. Строка одной
@@ -563,6 +567,10 @@ a.row-main:hover .name,
 
 .dot.kind-exchange {
   background: var(--ink-dim);
+}
+
+.dot.kind-manual {
+  background: var(--series-4);
 }
 
 .value {
@@ -806,6 +814,7 @@ button.primary:hover:not(:disabled) {
 }
 
 .group h3,
+.manual h3,
 .keys h3,
 .handover h3 {
   display: flex;
@@ -963,6 +972,75 @@ button.primary:hover:not(:disabled) {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+/* ─── ручные остатки ─── */
+
+.manual {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.manual > .hint {
+  margin: 0;
+}
+
+.manual-list {
+  display: flex;
+  flex-direction: column;
+  margin: 2px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.manual-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin: 0 -6px;
+  padding: 9px 6px;
+  border-top: 1px solid var(--line-soft);
+  border-radius: 8px;
+  transition: background 120ms;
+}
+
+.manual-row:first-child {
+  border-top: none;
+}
+
+.manual-row:hover {
+  background: var(--row-hover);
+}
+
+.manual-add {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.manual-add-row {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.manual-add-row .field {
+  flex: 1 1 130px;
+}
+
+.manual-add-row .manual-source {
+  flex: 1.4 1 170px;
+}
+
+.manual-add-row .manual-kind {
+  flex: 0 1 165px;
+}
+
+.manual-add-row .manual-amount {
+  flex: 0 1 120px;
 }
 
 /* ─── ключи в браузере ─── */

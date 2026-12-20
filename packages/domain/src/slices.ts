@@ -312,10 +312,11 @@ const SOURCE_KIND_TITLES: Record<SourceKind, string> = {
   onchain: "Он-чейн",
   "perp-dex": "Перп-декс",
   exchange: "Биржа",
+  manual: "Вручную",
 };
 
 /** Порядок фиксирован, а не выведен из стоимости: разрезы должны сравниваться. */
-const SOURCE_KIND_ORDER: SourceKind[] = ["onchain", "perp-dex", "exchange"];
+const SOURCE_KIND_ORDER: SourceKind[] = ["onchain", "perp-dex", "exchange", "manual"];
 
 /**
  * Сколько средств под собственными ключами владельца, а сколько на чужих
